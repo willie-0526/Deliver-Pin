@@ -48,6 +48,7 @@ import {
 } from './photoStorage';
 import {
   enqueueBusinessSync,
+  getFirestoreErrorCode,
   queueMigratedRecords,
   resolveConflictAndApply,
   subscribeSyncHealth,
@@ -344,6 +345,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const bootCompleteRef = useRef(false);
   const bootAttemptRef = useRef(0);
   const bgSyncInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const activeBusinessIdRef = useRef<string | null>(activeBusiness?.id || null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeBusinessIdRef.current = activeBusiness?.id || null;
+  }, [activeBusiness?.id]);
 
   const workspaceId = activeBusiness?.id || 'local';
   const isOwner = activeMembership?.role === 'owner';
@@ -465,6 +479,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     applyTextSize(preset);
   }, [settings?.textSize]);
 
+  const runCoordinatedSync = useCallback(
+    async (
+      bizId: string,
+      role: BusinessMembership['role'],
+      uid: string,
+      options?: {
+        incrementalOnly?: boolean;
+        isCancelled?: () => boolean;
+        recordBootMark?: boolean;
+      }
+    ): Promise<void> => {
+      if (!bizId || bizId === 'local' || !uid) return;
+      if (!navigator.onLine || !auth.currentUser || auth.currentUser.uid !== uid) return;
+      if (bgSyncInFlightRef.current || options?.isCancelled?.()) return;
+
+      bgSyncInFlightRef.current = true;
+      try {
+        // Strictly finish pending local uploads (coalesced across concurrent callers) BEFORE downloading
+        try {
+          await triggerSilentSync(bizId);
+        } catch {
+          // Outbox stays persisted in IndexedDB; download still protects pending entity keys
+        }
+
+        if (
+          options?.isCancelled?.() ||
+          !mountedRef.current ||
+          !navigator.onLine ||
+          !auth.currentUser ||
+          auth.currentUser.uid !== uid ||
+          activeBusinessIdRef.current !== bizId
+        ) {
+          return;
+        }
+
+        await ensureOfflineBusinessDatabase(bizId, role, uid, {
+          incrementalOnly: options?.incrementalOnly,
+          onProgress: (status) => {
+            if (!options?.isCancelled?.() && mountedRef.current && activeBusinessIdRef.current === bizId) {
+              setOfflineDbStatus(status);
+            }
+          },
+        });
+
+        if (options?.isCancelled?.() || !mountedRef.current) return;
+        if (options?.recordBootMark) {
+          markStartup('background_sync_done');
+          recordCoreStartupMeasures();
+        }
+        if (activeBusinessIdRef.current !== bizId) return;
+        await refreshLocalRecords(bizId);
+      } catch {
+        if (options?.recordBootMark && !options?.isCancelled?.() && mountedRef.current) {
+          markStartup('background_sync_done');
+        }
+      } finally {
+        bgSyncInFlightRef.current = false;
+      }
+    },
+    [refreshLocalRecords]
+  );
+
   // Track offline -> online transition for Scenario C (DO NOT interrupt immediately on reconnect)
   useEffect(() => {
     const wasOnline = prevOnlineRef.current;
@@ -472,26 +548,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!isOnline) {
       void localDb.saveSettings({ wasOfflineBeforeOnline: true }).then(setSettings);
     } else if (!wasOnline && isOnline) {
-      // Trigger silent upload + incremental download when connectivity returns
-      if (bootCompleteRef.current && !bgSyncInFlightRef.current && activeBusiness?.id && activeMembership) {
-        const actorUid = user?.uid || cachedUserDisplay?.uid;
-        bgSyncInFlightRef.current = true;
-        void triggerSilentSync(activeBusiness.id);
-        if (user && actorUid) {
-          void ensureOfflineBusinessDatabase(activeBusiness.id, activeMembership.role, actorUid, {
-            incrementalOnly: true,
-            onProgress: setOfflineDbStatus,
-          })
-            .then(() => refreshLocalRecords(activeBusiness.id))
-            .finally(() => {
-              bgSyncInFlightRef.current = false;
-            });
-        } else {
-          bgSyncInFlightRef.current = false;
-        }
+      // Trigger sequential upload-then-incremental-download only for a verified Firebase user
+      if (bootCompleteRef.current && user && activeBusiness?.id && activeMembership) {
+        void runCoordinatedSync(activeBusiness.id, activeMembership.role, user.uid, {
+          incrementalOnly: true,
+        });
       }
     }
-  }, [isOnline, user, activeBusiness?.id, activeMembership, cachedUserDisplay?.uid, refreshLocalRecords]);
+  }, [isOnline, user, activeBusiness?.id, activeMembership, runCoordinatedSync]);
 
   // App resume / focus trigger for silent sync + incremental pull
   // Ignores hidden visibility events and throttles rapid gallery-picker round-trips.
@@ -504,16 +568,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (now - lastRefreshAt < 5_000) return;
       lastRefreshAt = now;
       if (user && activeBusiness?.id && activeMembership && navigator.onLine) {
-        bgSyncInFlightRef.current = true;
-        void triggerSilentSync(activeBusiness.id);
-        void ensureOfflineBusinessDatabase(activeBusiness.id, activeMembership.role, user.uid, {
+        void runCoordinatedSync(activeBusiness.id, activeMembership.role, user.uid, {
           incrementalOnly: true,
-          onProgress: setOfflineDbStatus,
-        })
-          .then(() => refreshLocalRecords(activeBusiness.id))
-          .finally(() => {
-            bgSyncInFlightRef.current = false;
-          });
+        });
       }
     };
     window.addEventListener('focus', onFocus);
@@ -522,7 +579,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [user, activeBusiness?.id, activeMembership, refreshLocalRecords]);
+  }, [user, activeBusiness?.id, activeMembership, runCoordinatedSync]);
 
   // Rider presence heartbeat (every 60s when online and rider is active)
   useEffect(() => {
@@ -551,6 +608,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 1500);
 
     const clearBusinessUiState = () => {
+      activeBusinessIdRef.current = null;
       setMemberships([]);
       setPendingInvitations([]);
       setActiveBusiness(null);
@@ -565,49 +623,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const runBackgroundSyncOnce = (bizId: string, role: BusinessMembership['role'], uid: string) => {
-      if (bgSyncInFlightRef.current || cancelled) return;
-      bgSyncInFlightRef.current = true;
-      void triggerSilentSync(bizId);
-      void ensureOfflineBusinessDatabase(bizId, role, uid, {
-        onProgress: (status) => {
-          if (!cancelled) setOfflineDbStatus(status);
-        },
-      })
-        .then(() => {
-          if (!cancelled) {
-            markStartup('background_sync_done');
-            recordCoreStartupMeasures();
-            void refreshLocalRecords(bizId).catch(() => undefined);
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            markStartup('background_sync_done');
-          }
-        })
-        .finally(() => {
-          bgSyncInFlightRef.current = false;
-        });
+      void runCoordinatedSync(bizId, role, uid, {
+        isCancelled: () => cancelled,
+        recordBootMark: true,
+      });
     };
 
     // Helper: restore cached authenticated business session strictly from IndexedDB.
-    // Validates matching UID, active non-removed membership, and matching businessId to
-    // prevent any cross-user or cross-business leakage. Never erases records on error.
+    // Requires a verified Firebase UID and validates active non-removed membership and
+    // matching businessId to prevent any cross-user or cross-business leakage. Never erases records on error.
     const tryRestoreCachedSession = async (
-      expectedUid?: string,
-      options?: { requireExactUid?: boolean }
+      expectedUid: string
     ): Promise<{ restored: boolean; businessId?: string; role?: BusinessMembership['role'] }> => {
       try {
+        const targetUid = expectedUid.trim();
+        if (!targetUid) return { restored: false };
         const [cachedCtx, st] = await Promise.all([
           localDb.getSessionContext(),
           localDb.getSettings(),
         ]);
-        const targetUid = expectedUid || cachedCtx?.uid;
-        if (!targetUid) return { restored: false };
-        if (options?.requireExactUid && expectedUid && cachedCtx?.uid && cachedCtx.uid !== expectedUid) {
-          // Do not display another user's cached profile metadata
-          // (still verify memberships indexed strictly by expectedUid below)
-        }
 
         const cachedMems = (await localDb.listCachedMembershipsByUid(targetUid)).filter(
           (m) =>
@@ -636,6 +670,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             photoURL: cachedCtx.photoURL,
           });
         }
+        activeBusinessIdRef.current = preferred.businessId;
         setMemberships(cachedMems);
         setActiveMembership({
           ...preferred,
@@ -770,6 +805,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...preferred,
         permissions: normalizeStaffPermissions(preferred.permissions, preferred.role),
       };
+      activeBusinessIdRef.current = resolvedBiz.id;
       setActiveMembership(normalizedPreferred);
       setActiveBusiness(resolvedBiz);
       setIsOfflineSessionRestored(false);
@@ -840,12 +876,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         if (!firebaseUser) {
-          // Only preserve cached offline continuity when device is genuinely offline.
-          // When online with no valid Firebase session (signed out/expired/revoked), never restore cached access!
-          if (!navigator.onLine) {
-            const offlineRestore = await tryRestoreCachedSession();
-            if (offlineRestore.restored) return;
-          }
+          // Never restore cached business sessions without a verified Firebase Auth user,
+          // even when offline. Unauthenticated users stay in local-only mode with local records preserved.
           setUser(null);
           setCachedUserDisplay(null);
           setIsOfflineSessionRestored(false);
@@ -868,19 +900,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           photoURL: firebaseUser.photoURL || undefined,
         });
 
-        // Fast offline path when Firebase Auth persisted user locally while device is offline
+        // Fast offline path when Firebase Auth persisted a verified user locally while device is offline
         if (!navigator.onLine) {
-          const offlineRestore = await tryRestoreCachedSession(firebaseUser.uid, {
-            requireExactUid: true,
-          });
+          const offlineRestore = await tryRestoreCachedSession(firebaseUser.uid);
           if (offlineRestore.restored) return;
         }
 
         // Progressive startup: immediately restore matching local cache for this verified Firebase UID,
         // then reconcile authoritative memberships/permissions/revocations in the background.
-        const quickRestore = await tryRestoreCachedSession(firebaseUser.uid, {
-          requireExactUid: true,
-        });
+        const quickRestore = await tryRestoreCachedSession(firebaseUser.uid);
         if (isStale()) return;
 
         if (!quickRestore.restored) {
@@ -893,8 +921,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         // Non-blocking authoritative server verification & reconciliation
         void verifyAndReconcileRemote(firebaseUser, attemptSeq, quickRestore.businessId).catch(
-          (err) => {
+          async (err) => {
             if (isStale()) return;
+            const code = getFirestoreErrorCode(err);
+            if (code === 'permission-denied' || code === 'unauthenticated') {
+              // Revoke cached business access immediately without deleting user business records
+              await localDb.reconcileCachedMembershipsForUid(firebaseUser.uid, []).catch(() => undefined);
+              if (isStale()) return;
+              setIsOfflineSessionRestored(false);
+              clearBusinessUiState();
+              await refreshLocalRecords('local').catch(() => undefined);
+              setBootError(
+                code === 'unauthenticated'
+                  ? 'Your session expired. Please sign in again to access your business.'
+                  : 'Your access to this business could not be verified or was revoked.'
+              );
+              setBootState(code === 'unauthenticated' ? 'unauthenticated' : 'business_onboarding');
+              bootCompleteRef.current = true;
+              markStartup('membership_verification_done');
+              recordCoreStartupMeasures();
+              return;
+            }
             console.warn(
               'Background membership verification deferred:',
               err instanceof Error ? err.message : 'Network unavailable'
@@ -907,16 +954,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (err) {
         if (isStale()) return;
         console.error('Boot error:', err);
-        // Never wipe visible business data on a transient network/offline error!
-        if (auth.currentUser?.uid) {
-          const fallback = await tryRestoreCachedSession(auth.currentUser.uid, {
-            requireExactUid: true,
-          });
+        const code = getFirestoreErrorCode(err);
+        // Never restore cached business access on auth/permission revocation errors
+        if (code !== 'permission-denied' && code !== 'unauthenticated' && auth.currentUser?.uid) {
+          const fallback = await tryRestoreCachedSession(auth.currentUser.uid);
           if (fallback.restored) {
             setBootError(null);
             return;
           }
         }
+        clearBusinessUiState();
         await refreshLocalRecords('local').catch(() => undefined);
         setBootError(err instanceof Error ? err.message : 'Unable to verify account status.');
         setBootState('unauthenticated');

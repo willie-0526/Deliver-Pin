@@ -81,10 +81,11 @@ export async function buildOfflineDatabaseStatus(
   businessId: string,
   overrideState?: OfflineDatabaseStatus['state'],
   currentEntity: string | null = null,
-  lastError: string | null = null
+  lastError: string | null = null,
+  precomputedCounts?: OfflineDatabaseStatus['counts']
 ): Promise<OfflineDatabaseStatus> {
   const [counts, checkpoints, quota] = await Promise.all([
-    localDb.getStorageCounts(businessId),
+    precomputedCounts ? Promise.resolve(precomputedCounts) : localDb.getStorageCounts(businessId),
     localDb.listSyncCheckpoints(businessId),
     checkStorageQuota(),
   ]);
@@ -367,12 +368,23 @@ export function ensureOfflineBusinessDatabase(
 
   const runner = (async (): Promise<OfflineDatabaseStatus> => {
     const { incrementalOnly = false, onProgress } = options;
+    let cachedCounts: OfflineDatabaseStatus['counts'] | undefined;
     const emit = async (
       state: OfflineDatabaseStatus['state'],
       currentEntity: string | null = null,
       lastError: string | null = null
     ) => {
-      const st = await buildOfflineDatabaseStatus(businessId, state, currentEntity, lastError);
+      // Reuse counts across intermediate downloading progress steps to avoid scanning
+      // all 14 IndexedDB stores repeatedly; always recompute fresh counts on terminal states.
+      const reuse = state === 'downloading' && cachedCounts !== undefined;
+      const st = await buildOfflineDatabaseStatus(
+        businessId,
+        state,
+        currentEntity,
+        lastError,
+        reuse ? cachedCounts : undefined
+      );
+      cachedCounts = st.counts;
       onProgress?.(st);
       return st;
     };

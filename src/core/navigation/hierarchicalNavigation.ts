@@ -360,6 +360,27 @@ interface BrowserHistoryState {
   entityId?: string;
   depth: number;
   historyIndex: number;
+  stack?: NavEntry[];
+}
+
+function sanitizeHistoryStack(raw: unknown, section: SectionId): NavEntry[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const rootRoute = SECTION_ROOT_ROUTES[section];
+  const valid: NavEntry[] = [];
+  for (const item of raw.slice(0, MAX_STACK_DEPTH)) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as { routeId?: unknown; entityId?: unknown };
+    if (!isValidRouteId(candidate.routeId)) continue;
+    const def = ROUTE_REGISTRY[candidate.routeId];
+    if (def.section !== section) continue;
+    const safeEntity = def.acceptsEntityId ? sanitizeEntityId(candidate.entityId) : undefined;
+    valid.push(safeEntity ? { routeId: def.id, entityId: safeEntity } : { routeId: def.id });
+  }
+  if (valid.length === 0) return null;
+  if (valid[0].routeId !== rootRoute) {
+    valid.unshift({ routeId: rootRoute });
+  }
+  return valid.slice(0, MAX_STACK_DEPTH);
 }
 
 function detectNativeAndroidHost(): boolean {
@@ -877,6 +898,38 @@ export class HierarchicalNavigationManager {
     return { outcome: 'exit_app', section: activeSection };
   }
 
+  private writeHistoryState(
+    mode: 'replace' | 'push',
+    targetIndex: number = this.currentHistoryIndex
+  ): void {
+    if (typeof window === 'undefined' || !window.history) return;
+    const snap = this.getSnapshot();
+    const state: BrowserHistoryState = {
+      __dpNav: true,
+      workspaceId: snap.workspaceId,
+      section: snap.activeSection,
+      routeId: snap.currentEntry.routeId,
+      ...(snap.currentEntry.entityId ? { entityId: snap.currentEntry.entityId } : {}),
+      depth: snap.currentStack.length,
+      historyIndex: targetIndex,
+      ...(this.historyModePolicy === 'browser'
+        ? { stack: snap.currentStack.map(cloneEntry) }
+        : {}),
+    };
+    const hash = formatRouteToHash(snap.currentEntry);
+    const nextUrl = `${window.location.pathname}${window.location.search}${hash}`;
+
+    try {
+      if (mode === 'push') {
+        window.history.pushState(state, '', nextUrl);
+      } else {
+        window.history.replaceState(state, '', nextUrl);
+      }
+    } catch {
+      // Ignore restricted history API errors (e.g. sandboxed iframes)
+    }
+  }
+
   private syncBrowserHistory(mode: 'replace' | 'push'): void {
     if (typeof window === 'undefined' || !window.history) return;
     if (this.handlingPopState) return;
@@ -896,28 +949,7 @@ export class HierarchicalNavigationManager {
       this.currentHistoryIndex += 1;
     }
 
-    const snap = this.getSnapshot();
-    const state: BrowserHistoryState = {
-      __dpNav: true,
-      workspaceId: snap.workspaceId,
-      section: snap.activeSection,
-      routeId: snap.currentEntry.routeId,
-      ...(snap.currentEntry.entityId ? { entityId: snap.currentEntry.entityId } : {}),
-      depth: snap.currentStack.length,
-      historyIndex: this.currentHistoryIndex,
-    };
-    const hash = formatRouteToHash(snap.currentEntry);
-    const nextUrl = `${window.location.pathname}${window.location.search}${hash}`;
-
-    try {
-      if (effectiveMode === 'push') {
-        window.history.pushState(state, '', nextUrl);
-      } else {
-        window.history.replaceState(state, '', nextUrl);
-      }
-    } catch {
-      // Ignore restricted history API errors (e.g. sandboxed iframes)
-    }
+    this.writeHistoryState(effectiveMode, this.currentHistoryIndex);
   }
 
   /**
@@ -950,6 +982,9 @@ export class HierarchicalNavigationManager {
         ...(snap.currentEntry.entityId ? { entityId: snap.currentEntry.entityId } : {}),
         depth: snap.currentStack.length,
         historyIndex: this.currentHistoryIndex,
+        ...(this.historyModePolicy === 'browser'
+          ? { stack: snap.currentStack.map(cloneEntry) }
+          : {}),
       };
       window.history.replaceState(state, '', cleanUrl);
     } catch {
@@ -981,9 +1016,31 @@ export class HierarchicalNavigationManager {
       this.currentHistoryIndex = 0;
     }
 
-    // Initialize current entry cleanly via replaceState (never push duplicate init entries)
+    // Initialize current entry cleanly via replaceState (never push duplicate init entries).
+    // If sessionStorage already hydrated a richer internal stack whose top matches the current hash,
+    // preserve that deeper stack rather than flattening it with buildParentChainStack.
     if (window.location.hash && window.location.hash.length > 1) {
-      this.applyDeepLink(window.location.hash);
+      const parsed = parseHashToDeepLink(window.location.hash);
+      const ws = this.ensureWorkspace(this.currentWorkspaceId);
+      const parsedDef = parsed ? ROUTE_REGISTRY[parsed.routeId] : undefined;
+      const hydratedStack = parsedDef ? ws.sectionStacks[parsedDef.section] : undefined;
+      const hydratedTop =
+        hydratedStack && hydratedStack.length > 0 ? hydratedStack[hydratedStack.length - 1] : undefined;
+
+      if (
+        parsed &&
+        parsedDef &&
+        this.allowedSections.includes(parsedDef.section) &&
+        hydratedStack &&
+        hydratedStack.length > 1 &&
+        hydratedTop &&
+        entriesEqual(hydratedTop, parsed)
+      ) {
+        ws.activeSection = parsedDef.section;
+        this.syncBrowserHistory('replace');
+      } else {
+        this.applyDeepLink(window.location.hash);
+      }
     } else {
       this.syncBrowserHistory('replace');
     }
@@ -993,11 +1050,12 @@ export class HierarchicalNavigationManager {
       this.handlingPopState = true;
       try {
         const nextState = event.state as Partial<BrowserHistoryState> | null | undefined;
+        const prevHistoryIndex = this.currentHistoryIndex;
         // Desktop browser Forward navigation
         if (
           nextState?.__dpNav &&
           typeof nextState.historyIndex === 'number' &&
-          nextState.historyIndex > this.currentHistoryIndex &&
+          nextState.historyIndex > prevHistoryIndex &&
           isValidRouteId(nextState.routeId) &&
           !this.blockedGuard?.()
         ) {
@@ -1005,8 +1063,20 @@ export class HierarchicalNavigationManager {
           if (def && this.allowedSections.includes(def.section)) {
             this.currentHistoryIndex = nextState.historyIndex;
             const ws = this.ensureWorkspace(this.currentWorkspaceId);
+            const expectedTop: NavEntry =
+              def.acceptsEntityId && sanitizeEntityId(nextState.entityId)
+                ? { routeId: def.id, entityId: sanitizeEntityId(nextState.entityId) }
+                : { routeId: def.id };
+            const restoredStack = sanitizeHistoryStack(nextState.stack, def.section);
+            const restoredTop =
+              restoredStack && restoredStack.length > 0
+                ? restoredStack[restoredStack.length - 1]
+                : undefined;
             ws.activeSection = def.section;
-            ws.sectionStacks[def.section] = buildParentChainStack(def.id, nextState.entityId);
+            ws.sectionStacks[def.section] =
+              restoredStack && restoredTop && entriesEqual(restoredTop, expectedTop)
+                ? restoredStack
+                : buildParentChainStack(def.id, nextState.entityId);
             this.persistToStorage();
             for (const listener of this.listeners) {
               listener();
@@ -1016,17 +1086,40 @@ export class HierarchicalNavigationManager {
         }
 
         // Handle Back navigation via the single centralized resolver
+        const res = this.resolveBack();
+        if (res.outcome === 'exit_app') {
+          if (nextState?.__dpNav && typeof nextState.historyIndex === 'number') {
+            this.currentHistoryIndex = nextState.historyIndex;
+          }
+          // On desktop browsers, respect normal browser behavior (never force-close tab)
+          options?.onExitAtRoot?.();
+          return;
+        }
+
+        const routeStayedPut =
+          res.outcome === 'blocked' ||
+          res.outcome === 'closed_modal' ||
+          res.outcome === 'closed_drawer' ||
+          res.outcome === 'closed_menu' ||
+          res.outcome === 'handled_nested';
+
+        if (routeStayedPut && this.historyModePolicy === 'browser') {
+          // The browser cursor stepped back to slot idx-1, while our resolver consumed Back without
+          // changing routes. Push the active route back onto slot idx so slot idx-1 is NEVER overwritten.
+          const restoreIndex =
+            nextState?.__dpNav && typeof nextState.historyIndex === 'number'
+              ? Math.max(prevHistoryIndex, nextState.historyIndex + 1)
+              : prevHistoryIndex;
+          this.currentHistoryIndex = restoreIndex;
+          this.writeHistoryState('push', restoreIndex);
+          return;
+        }
+
         if (nextState?.__dpNav && typeof nextState.historyIndex === 'number') {
           this.currentHistoryIndex = nextState.historyIndex;
         }
-        const res = this.resolveBack();
-        if (res.outcome === 'exit_app') {
-          // On desktop browsers, respect normal browser behavior (never force-close tab)
-          options?.onExitAtRoot?.();
-        } else {
-          // Keep current URL hash & marker aligned with the resolved hierarchical destination
-          this.syncBrowserHistory('replace');
-        }
+        // Keep current URL hash & marker aligned with the resolved hierarchical destination
+        this.writeHistoryState('replace', this.currentHistoryIndex);
       } finally {
         this.handlingPopState = false;
       }
@@ -1141,6 +1234,10 @@ export class HierarchicalNavigationManager {
     this.allowedSections = [...ALL_SECTIONS];
     this.rootSection = GLOBAL_ROOT_SECTION;
     this.currentWorkspaceId = 'local';
+    this.currentHistoryIndex = 0;
+    this.historyModePolicy = 'browser';
+    this.syncHistoryMode = 'none';
+    this.handlingPopState = false;
     this.ensureWorkspace('local');
   }
 }

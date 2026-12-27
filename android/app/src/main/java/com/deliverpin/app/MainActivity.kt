@@ -18,6 +18,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -71,7 +72,9 @@ class MainActivity : AppCompatActivity() {
     private val inviteTokenRegex = Regex("^[A-Za-z0-9_-]{24,128}$")
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Native Back dispatch coordination (in-flight guard + timeout + bounded fallback)
+    // Native Back dispatch coordination (in-flight guard + timeout + sequence invalidation + bounded fallback)
+    private var activityResumed = false
+    private var webViewDestroyed = false
     private var backDispatchInFlight = false
     private var backDispatchSeq = 0L
     private var backTimeoutRunnable: Runnable? = null
@@ -82,11 +85,14 @@ class MainActivity : AppCompatActivity() {
     private var webAppReadyForEvents = false
     private var splashStartUptimeMs = 0L
     private var pendingInviteTokenForJs: String? = null
+    private var inviteDispatchInFlight = false
+    private var inviteDispatchSeq = 0L
 
     // Real connectivity tracking (replaces unconditional synthetic 'online' on resume)
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
     private var lastKnownNetworkAvailable = false
+    private var pendingNetworkEventWhilePaused: String? = null
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -124,10 +130,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val BACK_EVAL_TIMEOUT_MS = 1200L
+        private const val BACK_EVAL_TIMEOUT_MS = 2000L
         private const val BACK_FALLBACK_WINDOW_MS = 2500L
         private const val BACK_FALLBACK_PRESS_THRESHOLD = 3
         private const val NATIVE_SPLASH_MAX_WAIT_MS = 1500L
+        private const val STATE_PENDING_INVITE_TOKEN = "dp_pending_invite_token"
         private val DELIVERPIN_NAVY = Color.parseColor("#0A1C3F")
     }
 
@@ -317,12 +324,48 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                // Invalidate callbacks from the prior page lifecycle before new JS boots
+                webAppReadyForEvents = false
+                cancelInFlightBackDispatch(resetFallbackCount = true)
+                cancelInFlightInviteDispatch()
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                // If an invite arrived before page finished, attempt safe event delivery once JS attaches
+                // Retry queued invite only if JS has already signalled readiness
                 if (pendingInviteTokenForJs != null && webAppReadyForEvents) {
                     dispatchPendingInviteToWebApp()
                 }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                // Prevent unhandled renderer termination from killing the entire Activity task.
+                // Destroy the dead WebView and recreate cleanly (IndexedDB & Firebase Auth persist).
+                webAppReadyForEvents = false
+                webViewDestroyed = true
+                cancelInFlightBackDispatch(resetFallbackCount = true)
+                cancelInFlightInviteDispatch()
+                if (view != null && view === webView) {
+                    try {
+                        (view.parent as? android.view.ViewGroup)?.removeView(view)
+                        view.destroy()
+                    } catch (_: Exception) {
+                        // Ignore teardown failure on already-dead renderer
+                    }
+                }
+                if (!isFinishing && !isDestroyed) {
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            recreate()
+                        }
+                    }
+                }
+                return true
             }
         }
 
@@ -415,18 +458,22 @@ class MainActivity : AppCompatActivity() {
             }
             webView.loadUrl(startUrl)
         } else {
+            val savedInvite = savedInstanceState.getString(STATE_PENDING_INVITE_TOKEN)
+            if (savedInvite != null && inviteTokenRegex.matches(savedInvite)) {
+                pendingInviteTokenForJs = savedInvite
+            }
             webView.restoreState(savedInstanceState)
         }
     }
 
     private fun dispatchBackToWebView() {
-        // In-flight guard prevents overlapping rapid Back presses from skipping pages
-        if (backDispatchInFlight) return
+        // Ignore Back while paused/backgrounded, after renderer teardown, or while a previous Back evaluation is in flight
+        if (!activityResumed || webViewDestroyed || backDispatchInFlight) return
         val seq = ++backDispatchSeq
         backDispatchInFlight = true
 
         val timeoutTask = Runnable {
-            if (seq != backDispatchSeq) return@Runnable
+            if (seq != backDispatchSeq || !activityResumed) return@Runnable
             backDispatchInFlight = false
             backTimeoutRunnable = null
             handleUnavailableJsBack()
@@ -439,18 +486,21 @@ class MainActivity : AppCompatActivity() {
                 "(function(){ try { return typeof window.__deliverPinHandleBack === 'function' ? window.__deliverPinHandleBack() : 'missing'; } catch (e) { return 'error'; } })()"
             ) { rawResult ->
                 mainHandler.post {
-                    if (seq != backDispatchSeq) return@post
+                    // Reject stale callbacks from before pause, page reload, renderer reset, or newer Back request
+                    if (seq != backDispatchSeq || !activityResumed) return@post
                     clearBackTimeout()
                     backDispatchInFlight = false
                     val result = rawResult?.trim()?.trim('"') ?: "missing"
                     when (result) {
                         "exit" -> {
                             unavailableBackPressCount = 0
+                            lastUnavailableBackPressMs = 0L
                             // Preserve Activity & WebView state like WhatsApp when leaving Pin Here root
                             moveTaskToBack(true)
                         }
                         "handled", "confirm_exit" -> {
                             unavailableBackPressCount = 0
+                            lastUnavailableBackPressMs = 0L
                         }
                         else -> {
                             handleUnavailableJsBack()
@@ -461,7 +511,9 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             clearBackTimeout()
             backDispatchInFlight = false
-            handleUnavailableJsBack()
+            if (activityResumed) {
+                handleUnavailableJsBack()
+            }
         }
     }
 
@@ -470,11 +522,28 @@ class MainActivity : AppCompatActivity() {
         backTimeoutRunnable = null
     }
 
+    private fun cancelInFlightBackDispatch(resetFallbackCount: Boolean = false) {
+        // Incrementing sequence invalidates any delayed evaluateJavascript callback still in flight
+        backDispatchSeq++
+        clearBackTimeout()
+        backDispatchInFlight = false
+        if (resetFallbackCount) {
+            unavailableBackPressCount = 0
+            lastUnavailableBackPressMs = 0L
+        }
+    }
+
+    private fun cancelInFlightInviteDispatch() {
+        inviteDispatchSeq++
+        inviteDispatchInFlight = false
+    }
+
     /**
      * Safe bounded fallback when JS Back handler is temporarily absent (boot/error boundary).
      * Never exits on a single missing callback, and never permanently traps the user if JS hangs.
      */
     private fun handleUnavailableJsBack() {
+        if (!activityResumed) return
         val now = SystemClock.uptimeMillis()
         if (now - lastUnavailableBackPressMs > BACK_FALLBACK_WINDOW_MS) {
             unavailableBackPressCount = 1
@@ -485,6 +554,7 @@ class MainActivity : AppCompatActivity() {
 
         if (unavailableBackPressCount >= BACK_FALLBACK_PRESS_THRESHOLD) {
             unavailableBackPressCount = 0
+            lastUnavailableBackPressMs = 0L
             moveTaskToBack(true)
         }
     }
@@ -496,20 +566,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Preserves pendingInviteTokenForJs until the web application explicitly acknowledges receipt
+     * by returning `true` from window.__deliverPinAcceptInvite(token). Never discards a token via
+     * an unacknowledged DOM event fallback.
+     */
     private fun dispatchPendingInviteToWebApp() {
         val token = pendingInviteTokenForJs ?: return
+        if (!webAppReadyForEvents || webViewDestroyed || inviteDispatchInFlight) return
+        val seq = ++inviteDispatchSeq
+        inviteDispatchInFlight = true
         val quotedToken = JSONObject.quote(token)
-        val js = "(function(){ try { if (window.__deliverPinAcceptInvite) { return window.__deliverPinAcceptInvite($quotedToken) ? 'delivered' : 'queued'; } window.dispatchEvent(new CustomEvent('deliverpin:invite', { detail: { token: $quotedToken } })); return 'dispatched'; } catch (e) { return 'error'; } })()"
+        val js = "(function(){ try { if (typeof window.__deliverPinAcceptInvite === 'function') { return window.__deliverPinAcceptInvite($quotedToken) === true ? 'delivered' : 'deferred'; } return 'missing'; } catch (e) { return 'error'; } })()"
         try {
             webView.evaluateJavascript(js) { rawResult ->
-                val status = rawResult?.trim()?.trim('"') ?: "error"
-                if (status == "delivered" || status == "dispatched") {
-                    if (pendingInviteTokenForJs == token) {
+                mainHandler.post {
+                    if (seq != inviteDispatchSeq) return@post
+                    inviteDispatchInFlight = false
+                    val status = rawResult?.trim()?.trim('"') ?: "error"
+                    if (status == "delivered" && pendingInviteTokenForJs == token) {
                         pendingInviteTokenForJs = null
                     }
+                    // On 'missing', 'deferred', or 'error', retain pendingInviteTokenForJs
+                    // until the next notifyAppReady() / onResume() / onPageFinished() retry.
                 }
             }
         } catch (_: Exception) {
+            inviteDispatchInFlight = false
             // Keep token queued for next readiness notification
         }
     }
@@ -555,6 +638,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun dispatchNetworkEvent(eventName: String) {
         if (eventName != "online" && eventName != "offline") return
+        // Avoid evaluating JS into a paused, destroyed, or unready WebView; replay latest state on resume/ready
+        if (!activityResumed || webViewDestroyed || !webAppReadyForEvents) {
+            pendingNetworkEventWhilePaused = eventName
+            return
+        }
+        pendingNetworkEventWhilePaused = null
         try {
             webView.evaluateJavascript(
                 "window.dispatchEvent(new Event('$eventName'));",
@@ -610,6 +699,16 @@ class MainActivity : AppCompatActivity() {
                 webAppReadyForEvents = true
                 if (pendingInviteTokenForJs != null) {
                     dispatchPendingInviteToWebApp()
+                }
+                pendingNetworkEventWhilePaused?.let { pending ->
+                    if (activityResumed && !webViewDestroyed) {
+                        val expected = if (isNetworkCurrentlyAvailable()) "online" else "offline"
+                        if (pending == expected) {
+                            dispatchNetworkEvent(pending)
+                        } else {
+                            pendingNetworkEventWhilePaused = null
+                        }
+                    }
                 }
             }
         }
@@ -877,24 +976,53 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        if (pendingInviteTokenForJs != null) {
+            outState.putString(STATE_PENDING_INVITE_TOKEN, pendingInviteTokenForJs)
+        }
+        if (!webViewDestroyed) {
+            try {
+                webView.saveState(outState)
+            } catch (_: Exception) {
+                // Ignore if WebView renderer is gone
+            }
+        }
     }
 
     override fun onPause() {
-        webView.evaluateJavascript(
-            "window.dispatchEvent(new CustomEvent('deliverpin:lifecycle', { detail: { state: 'pause', ts: ${System.currentTimeMillis()} } }));",
-            null,
-        )
+        activityResumed = false
+        // Cancel pending Back timeout and invalidate any in-flight Back callback before backgrounding
+        cancelInFlightBackDispatch(resetFallbackCount = true)
+        if (!webViewDestroyed) {
+            try {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('deliverpin:lifecycle', { detail: { state: 'pause', ts: ${System.currentTimeMillis()} } }));",
+                    null,
+                )
+            } catch (_: Exception) {
+                // Ignore if WebView is tearing down
+            }
+        }
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         val nowMs = System.currentTimeMillis()
-        webView.evaluateJavascript(
-            "window.dispatchEvent(new CustomEvent('deliverpin:lifecycle', { detail: { state: 'resume', ts: $nowMs } }));",
-            null,
-        )
+        if (!webViewDestroyed) {
+            try {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('deliverpin:lifecycle', { detail: { state: 'resume', ts: $nowMs } }));",
+                    null,
+                )
+            } catch (_: Exception) {
+                // Ignore if WebView is tearing down
+            }
+        }
+        // Retry any unacknowledged invite token once resumed and ready
+        if (webAppReadyForEvents && !webViewDestroyed && pendingInviteTokenForJs != null) {
+            dispatchPendingInviteToWebApp()
+        }
         // Only signal connectivity restoration if actual network availability transitioned offline -> online
         val nowAvailable = isNetworkCurrentlyAvailable()
         if (nowAvailable && !lastKnownNetworkAvailable) {
@@ -903,12 +1031,25 @@ class MainActivity : AppCompatActivity() {
         } else if (!nowAvailable && lastKnownNetworkAvailable) {
             lastKnownNetworkAvailable = false
             dispatchNetworkEvent("offline")
+        } else {
+            pendingNetworkEventWhilePaused?.let { pending ->
+                if (webAppReadyForEvents && !webViewDestroyed) {
+                    val expected = if (nowAvailable) "online" else "offline"
+                    if (pending == expected) {
+                        dispatchNetworkEvent(pending)
+                    } else {
+                        pendingNetworkEventWhilePaused = null
+                    }
+                }
+            }
         }
     }
 
     override fun onDestroy() {
-        clearBackTimeout()
-        backDispatchInFlight = false
+        activityResumed = false
+        webViewDestroyed = true
+        cancelInFlightBackDispatch(resetFallbackCount = true)
+        cancelInFlightInviteDispatch()
         unregisterRealNetworkCallback()
         cancelFileChooser()
         super.onDestroy()

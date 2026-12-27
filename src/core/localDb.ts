@@ -1024,6 +1024,61 @@ export const localDb = {
     assignmentHistory: number;
     communicationLogs: number;
   }> {
+    const db = await getDb();
+    const tx = db.transaction(
+      [
+        'customers',
+        'locationHistory',
+        'products',
+        'inventoryMovements',
+        'sales',
+        'orders',
+        'expenses',
+        'csvImports',
+        'deliveries',
+        'teamMembers',
+        'teamInvitations',
+        'riderAvailabilities',
+        'assignmentHistory',
+        'communicationLogs',
+      ],
+      'readonly'
+    );
+
+    const countAll = (
+      storeName:
+        | 'locationHistory'
+        | 'inventoryMovements'
+        | 'csvImports'
+        | 'teamInvitations'
+        | 'riderAvailabilities'
+        | 'assignmentHistory'
+        | 'communicationLogs'
+    ) => tx.objectStore(storeName).index('by-business').count(businessId);
+
+    const countActive = async (
+      storeName:
+        | 'customers'
+        | 'products'
+        | 'sales'
+        | 'orders'
+        | 'expenses'
+        | 'deliveries'
+        | 'teamMembers',
+      isRemoved: (row: { deletedAt?: number | null; removedAt?: number | null }) => boolean
+    ): Promise<number> => {
+      let active = 0;
+      let cursor = await tx.objectStore(storeName).index('by-business').openCursor(businessId);
+      while (cursor) {
+        if (!isRemoved(cursor.value)) active++;
+        cursor = await cursor.continue();
+      }
+      return active;
+    };
+
+    const notSoftDeleted = (r: { deletedAt?: number | null }) => Boolean(r.deletedAt);
+    const notRemovedMember = (m: { removedAt?: number | null }) => Boolean(m.removedAt);
+
     const [
       customers,
       locationHistory,
@@ -1040,36 +1095,38 @@ export const localDb = {
       assignmentHistory,
       communicationLogs,
     ] = await Promise.all([
-      this.listCustomers(businessId),
-      this.listLocationHistoryByBusiness(businessId),
-      this.listProducts(businessId),
-      this.listInventoryMovements(businessId),
-      this.listSales(businessId),
-      this.listOrders(businessId),
-      this.listExpenses(businessId),
-      this.listCsvImports(businessId),
-      this.listDeliveries(businessId),
-      this.listTeamMembers(businessId),
-      this.listTeamInvitations(businessId),
-      this.listRiderAvailabilities(businessId),
-      this.listAssignmentHistory(businessId),
-      this.listCommunicationLogs(businessId),
+      countActive('customers', notSoftDeleted),
+      countAll('locationHistory'),
+      countActive('products', notSoftDeleted),
+      countAll('inventoryMovements'),
+      countActive('sales', notSoftDeleted),
+      countActive('orders', notSoftDeleted),
+      countActive('expenses', notSoftDeleted),
+      countAll('csvImports'),
+      countActive('deliveries', notSoftDeleted),
+      countActive('teamMembers', notRemovedMember),
+      countAll('teamInvitations'),
+      countAll('riderAvailabilities'),
+      countAll('assignmentHistory'),
+      countAll('communicationLogs'),
     ]);
+    await tx.done;
+
     return {
-      customers: customers.length,
-      locationHistory: locationHistory.length,
-      products: products.length,
-      inventoryMovements: inventoryMovements.length,
-      sales: sales.length,
-      orders: orders.length,
-      expenses: expenses.length,
-      csvImports: csvImports.length,
-      deliveries: deliveries.length,
-      members: members.length,
-      invitations: invitations.length,
-      riderAvailability: riderAvailability.length,
-      assignmentHistory: assignmentHistory.length,
-      communicationLogs: communicationLogs.length,
+      customers,
+      locationHistory,
+      products,
+      inventoryMovements,
+      sales,
+      orders,
+      expenses,
+      csvImports,
+      deliveries,
+      members,
+      invitations,
+      riderAvailability,
+      assignmentHistory,
+      communicationLogs,
     };
   },
 };

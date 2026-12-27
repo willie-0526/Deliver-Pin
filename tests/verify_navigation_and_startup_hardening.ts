@@ -306,7 +306,8 @@ async function main() {
     assert.match(kt, /BACK_FALLBACK_PRESS_THRESHOLD/);
     assert.match(kt, /'missing'/);
     assert.match(kt, /deliverInviteTokenToWebApp/);
-    assert.match(kt, /deliverpin:invite/);
+    assert.match(kt, /__deliverPinAcceptInvite\([^)]+\)\s*===\s*true\s*\?\s*'delivered'\s*:\s*'deferred'/);
+    assert.doesNotMatch(kt, /CustomEvent\('deliverpin:invite'/);
     assert.match(kt, /notifyAppReady/);
     assert.match(kt, /installSplashScreen\(\)/);
     assert.match(kt, /registerNetworkCallback/);
@@ -370,8 +371,9 @@ async function main() {
     assert.match(ctx, /markStartup\('local_session_ready'\)/);
     assert.match(ctx, /markStartup\('membership_verification_done'\)/);
     assert.match(ctx, /markStartup\('background_sync_done'\)/);
-    // Online with no valid Firebase user must NEVER restore cached session
-    assert.match(ctx, /if \(!firebaseUser\) \{[\s\S]{0,360}if \(!navigator\.onLine\) \{/);
+    // Missing Firebase user must NEVER restore cached business sessions even offline
+    assert.doesNotMatch(ctx, /if \(!firebaseUser\) \{[\s\S]{0,360}tryRestoreCachedSession\(/);
+    assert.match(ctx, /const tryRestoreCachedSession = async \(\s*expectedUid: string\s*\)/);
   });
 
   await test('METRICS: startupMetrics records all 6 marks safely and computes measures without throwing', () => {

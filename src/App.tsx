@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -6,6 +6,7 @@ import {
   MapPin,
   PanelLeftClose,
   PanelLeftOpen,
+  RotateCcw,
   ShoppingBag,
   Truck,
   User,
@@ -22,18 +23,129 @@ import { WorkspaceSwitcher } from './components/WorkspaceSwitcher';
 import { AppProvider, useApp, type PrimaryTab } from './core/AppContext';
 import { appNavigationManager } from './core/navigation/hierarchicalNavigation';
 import type { Customer, InvitationPreview } from './core/types';
-import { AccountControlCentre } from './modules/business/AccountControlCentre';
-import { CustomersView } from './modules/business/CustomersView';
-import { DeliveriesAndRouteView } from './modules/business/DeliveriesAndRouteView';
 import { HomePinHereView } from './modules/business/HomePinHereView';
 import { PinHereModal } from './modules/business/PinHereModal';
-import { SalesOrdersView } from './modules/business/SalesOrdersView';
 import { extractInviteTokenFromLocation, getPendingInviteToken, isValidInviteTokenFormat, savePendingInviteToken } from './core/invitations';
 import { markStartup } from './core/startupMetrics';
 import { BusinessOnboardingView } from './modules/onboarding/BusinessOnboardingView';
 import { InvitationAcceptView } from './modules/onboarding/InvitationAcceptView';
 import { RiderOnboardingView } from './modules/onboarding/RiderOnboardingView';
 import { RiderDeliveriesView } from './modules/rider/RiderDeliveriesView';
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    try {
+      return await loader();
+    } catch (firstErr) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        return await loader();
+      } catch {
+        throw firstErr;
+      }
+    }
+  });
+}
+
+const AccountControlCentre = lazyWithRetry(() =>
+  import('./modules/business/AccountControlCentre').then((m) => ({ default: m.AccountControlCentre }))
+);
+const CustomersView = lazyWithRetry(() =>
+  import('./modules/business/CustomersView').then((m) => ({ default: m.CustomersView }))
+);
+const DeliveriesAndRouteView = lazyWithRetry(() =>
+  import('./modules/business/DeliveriesAndRouteView').then((m) => ({ default: m.DeliveriesAndRouteView }))
+);
+const SalesOrdersView = lazyWithRetry(() =>
+  import('./modules/business/SalesOrdersView').then((m) => ({ default: m.SalesOrdersView }))
+);
+
+interface SectionChunkErrorBoundaryProps {
+  resetKey: string;
+  children: React.ReactNode;
+}
+
+interface SectionChunkErrorBoundaryState {
+  hasError: boolean;
+}
+
+class SectionChunkErrorBoundary extends React.Component<
+  SectionChunkErrorBoundaryProps,
+  SectionChunkErrorBoundaryState
+> {
+  state: SectionChunkErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): SectionChunkErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: SectionChunkErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('DeliverPin section load error:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      const offline = typeof navigator !== 'undefined' && !navigator.onLine;
+      return (
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-sm w-full dp-glass-prominent rounded-[24px] p-6 text-center space-y-3">
+            <AlertTriangle className="w-7 h-7 text-amber-600 dark:text-amber-300 mx-auto" />
+            <h2 className="text-base font-bold text-[#0A1C3F] dark:text-slate-100">
+              {offline ? 'Section unavailable offline' : 'Could not load this section'}
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              {offline
+                ? 'This screen has not been downloaded on this device yet. Connect to the internet once or reload when online.'
+                : 'A newer version of DeliverPin may be available. Your saved records remain safe on this device.'}
+            </p>
+            <div className="flex items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false })}
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] dark:text-slate-100"
+              >
+                Try again
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-full dp-glass-orange-cta text-xs font-bold"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reload
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const SectionLoadingFallback: React.FC = () => (
+  <div
+    role="status"
+    aria-live="polite"
+    className="flex-1 flex flex-col gap-3 p-4 lg:p-6 max-w-5xl w-full mx-auto"
+  >
+    <div className="h-24 rounded-[22px] bg-white/40 dark:bg-white/5 animate-pulse" />
+    <div className="grid grid-cols-2 gap-3">
+      <div className="h-20 rounded-[18px] bg-white/35 dark:bg-white/5 animate-pulse" />
+      <div className="h-20 rounded-[18px] bg-white/35 dark:bg-white/5 animate-pulse" />
+    </div>
+    <div className="h-44 rounded-[22px] bg-white/30 dark:bg-white/5 animate-pulse" />
+    <span className="sr-only">Loading section…</span>
+  </div>
+);
 
 const AppShell: React.FC = () => {
   useLiquidGlassCapabilities();
@@ -210,6 +322,19 @@ const AppShell: React.FC = () => {
       delete w.__deliverPinAcceptInvite;
     };
   }, []);
+
+  // Surface any invite token queued during mandatory POS Google recovery once recovery clears
+  const prevRecoveryActiveRef = useRef<boolean>(Boolean(posRecoveryState?.active));
+  useEffect(() => {
+    const isNowActive = Boolean(posRecoveryState?.active);
+    if (prevRecoveryActiveRef.current && !isNowActive) {
+      const queued = getPendingInviteToken();
+      if (queued && isValidInviteTokenFormat(queued)) {
+        setInviteToken(queued);
+      }
+    }
+    prevRecoveryActiveRef.current = isNowActive;
+  }, [posRecoveryState?.active]);
 
   // Dismiss native Android splash screen & flush any queued invite intent once first usable screen is ready
   const appReadyNotifiedRef = useRef(false);
@@ -585,7 +710,11 @@ const AppShell: React.FC = () => {
             <span>{syncHealth.unresolvedError}</span>
           </div>
         )}
-        <div className="flex-1 flex flex-col min-w-0">{renderMain()}</div>
+        <div className="flex-1 flex flex-col min-w-0">
+          <SectionChunkErrorBoundary resetKey={activeTab}>
+            <Suspense fallback={<SectionLoadingFallback />}>{renderMain()}</Suspense>
+          </SectionChunkErrorBoundary>
+        </div>
       </main>
 
       {/* Mobile Stationary Viewport-Root Bottom Navigation (WhatsApp-style) */}

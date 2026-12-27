@@ -125,7 +125,10 @@ export interface SyncHealth {
 type SyncListener = (health: SyncHealth) => void;
 
 const listeners = new Set<SyncListener>();
-let isFlushing = false;
+let activeFlushPromise: Promise<void> | null = null;
+let pendingRerunAll = false;
+const pendingRerunBusinessIds = new Set<string>();
+const MAX_COALESCED_PASSES = 10;
 let retryTimer: number | null = null;
 let lastUnresolvedError: string | null = null;
 let lastAttemptAt: number | null = null;
@@ -219,30 +222,80 @@ export async function enqueueBusinessSync(
   void triggerSilentSync(businessId);
 }
 
+function queueRerun(businessId?: string): void {
+  if (!businessId) {
+    pendingRerunAll = true;
+    pendingRerunBusinessIds.clear();
+    return;
+  }
+  if (!pendingRerunAll) {
+    pendingRerunBusinessIds.add(businessId);
+  }
+}
+
 export async function triggerSilentSync(businessId?: string): Promise<void> {
-  if (isFlushing) return;
   if (!navigator.onLine) return;
   if (!auth.currentUser) return;
 
-  isFlushing = true;
+  if (activeFlushPromise) {
+    queueRerun(businessId);
+    return activeFlushPromise;
+  }
+
+  let nextScope: string | undefined = businessId;
+  activeFlushPromise = (async () => {
+    let passes = 0;
+    try {
+      while (passes < MAX_COALESCED_PASSES) {
+        if (!navigator.onLine || !auth.currentUser) break;
+        passes += 1;
+        await runSingleSyncPass(nextScope);
+
+        if (pendingRerunAll) {
+          pendingRerunAll = false;
+          pendingRerunBusinessIds.clear();
+          nextScope = undefined;
+          continue;
+        }
+        const iter = pendingRerunBusinessIds.values().next();
+        if (!iter.done) {
+          nextScope = iter.value;
+          pendingRerunBusinessIds.delete(nextScope);
+          continue;
+        }
+        break;
+      }
+    } finally {
+      pendingRerunAll = false;
+      pendingRerunBusinessIds.clear();
+      activeFlushPromise = null;
+    }
+  })();
+
+  return activeFlushPromise;
+}
+
+async function runSingleSyncPass(businessId?: string): Promise<void> {
+  if (!navigator.onLine) return;
+  if (!auth.currentUser) return;
+
   lastAttemptAt = Date.now();
   let refreshedTokenThisPass = false;
 
-  try {
-    const queue = await localDb.listSyncQueue(businessId);
-    if (queue.length === 0) {
-      lastUnresolvedError = null;
-      notify(0);
-      return;
-    }
+  const queue = await localDb.listSyncQueue(businessId);
+  if (queue.length === 0) {
+    lastUnresolvedError = null;
+    notify(0);
+    return;
+  }
 
-    // Order by dependency priority, then creation time
-    const ordered = [...queue].sort((a, b) => {
-      const pa = DEPENDENCY_PRIORITY[a.entityType];
-      const pb = DEPENDENCY_PRIORITY[b.entityType];
-      if (pa !== pb) return pa - pb;
-      return a.createdAt - b.createdAt;
-    });
+  // Order by dependency priority, then creation time
+  const ordered = [...queue].sort((a, b) => {
+    const pa = DEPENDENCY_PRIORITY[a.entityType];
+    const pb = DEPENDENCY_PRIORITY[b.entityType];
+    if (pa !== pb) return pa - pb;
+    return a.createdAt - b.createdAt;
+  });
 
     const now = Date.now();
     let earliestRetry: number | null = null;
@@ -257,7 +310,7 @@ export async function triggerSilentSync(businessId?: string): Promise<void> {
         earliestRetry = earliestRetry ? Math.min(earliestRetry, item.nextRetryAt) : item.nextRetryAt;
         continue;
       }
-      if (!navigator.onLine) break;
+      if (!navigator.onLine || !auth.currentUser) break;
 
       if (LOCAL_ONLY_UNTIL_RULES_DEPLOYED.has(item.entityType)) {
         // Keep safely stored locally without triggering repeated permission-denied errors.
@@ -484,9 +537,6 @@ export async function triggerSilentSync(businessId?: string): Promise<void> {
         void triggerSilentSync(businessId);
       }, Math.max(2000, earliestRetry - Date.now()));
     }
-  } finally {
-    isFlushing = false;
-  }
 }
 
 export async function queueMigratedRecords(
