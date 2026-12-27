@@ -1,0 +1,95 @@
+// PROPOSED ONLY — NOT DEPLOYED TO PRODUCTION
+// Drop-in block to insert inside `match /businesses/{businessId}` in `firestore.rules`
+// after explicit owner review and emulator/staging verification.
+//
+// Security properties (Eight Pillars):
+// 1. Authenticated + email_verified on create.
+// 2. Path ID validation (`isValidId(logId)`).
+// 3. Strict business membership gate (`isBusinessStaffOrOwner` or `isBusinessRider` scoped to own logs).
+// 4. Standalone `isValidCommunicationLog` helper validating required/allowed keys, types, enums, and bounds.
+// 5. Ownership integrity (`initiatedByUid == request.auth.uid`).
+// 6. Referential check verifying the referenced delivery belongs to the same business.
+// 7. Strict immutability (`allow update, delete: if false;`) — append-only communication audit log.
+// 8. Query-safe `allow list` evaluating `resource.data.initiatedByUid` for Riders.
+
+function isValidCommunicationLog(data, businessId, logId) {
+  return data.keys().hasAll([
+      'id',
+      'businessId',
+      'deliveryId',
+      'recipientName',
+      'recipientContact',
+      'channel',
+      'initiatedByUid',
+      'initiatedByName',
+      'messagePreview',
+      'status',
+      'timestamp'
+    ])
+    && data.keys().hasOnly([
+      'id',
+      'businessId',
+      'deliveryId',
+      'recipientName',
+      'recipientContact',
+      'channel',
+      'method',
+      'providerMessageId',
+      'errorMessage',
+      'initiatedByUid',
+      'initiatedByName',
+      'messagePreview',
+      'status',
+      'offlinePendingSync',
+      'timestamp'
+    ])
+    && data.id == logId
+    && data.businessId == businessId
+    && isValidId(data.deliveryId)
+    && isBoundedStr(data.recipientName, 160)
+    && isBoundedStr(data.recipientContact, 160)
+    && data.channel in ['sms', 'whatsapp', 'email', 'share_sheet', 'other']
+    && (!('method' in data) || data.method in ['app_share', 'cloud_api'])
+    && (!('providerMessageId' in data) || data.providerMessageId == null || isBoundedStr(data.providerMessageId, 200))
+    && (!('errorMessage' in data) || data.errorMessage == null || isBoundedStr(data.errorMessage, 500))
+    && data.initiatedByUid == request.auth.uid
+    && isBoundedStr(data.initiatedByName, 160)
+    && isBoundedStr(data.messagePreview, 1000)
+    && data.status in [
+      'prepared',
+      'app_opened',
+      'returned_from_share',
+      'submitted',
+      'accepted_by_provider',
+      'provider_confirmed',
+      'delivered',
+      'read',
+      'failed'
+    ]
+    && (!('offlinePendingSync' in data) || data.offlinePendingSync is bool)
+    && data.timestamp is number
+    && data.timestamp > 0;
+}
+
+match /communicationLogs/{logId} {
+  allow get: if isValidId(logId) && (
+    isBusinessStaffOrOwner(businessId)
+    || (isBusinessRider(businessId) && existing().initiatedByUid == request.auth.uid)
+  );
+  allow list: if isBusinessStaffOrOwner(businessId) || (
+    isBusinessRider(businessId) && resource.data.initiatedByUid == request.auth.uid
+  );
+  allow create: if isEmailVerified()
+    && isValidId(logId)
+    && isValidCommunicationLog(incoming(), businessId, logId)
+    && hasActiveMembership(businessId)
+    && exists(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(incoming().deliveryId))
+    && (
+      isBusinessStaffOrOwner(businessId)
+      || (
+        isBusinessRider(businessId)
+        && get(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(incoming().deliveryId)).data.assignedToUid == request.auth.uid
+      )
+    );
+  allow update, delete: if false;
+}

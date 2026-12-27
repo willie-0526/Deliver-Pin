@@ -1,0 +1,1438 @@
+# DELIVERPIN: COMPREHENSIVE PRODUCT, UI, POS, ORGANIZATION AND WORKFLOW IMPROVEMENT
+
+## PRIMARY INSTRUCTION
+
+Act as a senior software architect, product designer, financial systems engineer, database architect, security engineer and experienced application developer.
+
+I want to significantly improve DeliverPin.
+
+This is not simply a visual redesign. I want to improve the application's usability, business workflows, navigation, POS functionality, financial management, organizational structure, security and overall reliability.
+
+The application must remain a unified platform.
+
+Do not create disconnected features that duplicate existing functionality.
+
+Do not sacrifice the application's primary purpose: connecting businesses with their regular customers and managing deliveries through their riders.
+
+At the same time, DeliverPin should provide the operational and financial capabilities expected of a modern retail and wholesale business management application.
+
+The application should combine:
+
+1. Customer relationship management.
+2. Customer location management.
+3. Delivery management.
+4. Rider management.
+5. Product and inventory management.
+6. Point of Sale (POS).
+7. Sales recording.
+8. Expense management.
+9. Profit and loss analysis.
+10. Business financial reporting.
+11. Multi-business and team management.
+
+The interface must retain the established DeliverPin Liquid Glass visual identity.
+
+---
+
+# PART 1: MANDATORY IMPLEMENTATION SAFEGUARDS
+
+Before making any changes:
+
+1. Inspect the complete existing application.
+2. Inspect the existing database and relationships.
+3. Inspect existing authentication and authorization.
+4. Inspect the existing customer, product, sales, order and delivery workflows.
+5. Inspect the existing Liquid Glass implementation.
+6. Identify existing functionality that can be reused.
+7. Identify existing defects and duplicated functionality.
+8. Identify potential data migration requirements.
+
+Preserve all existing:
+- User accounts.
+- Authentication configurations.
+- Business records.
+- Customers.
+- Customer GPS coordinates.
+- Products.
+- Sales.
+- Orders.
+- Deliveries.
+- Uploaded files.
+- Database tables.
+- Storage buckets.
+- Database policies.
+- Existing integrations.
+
+Do not reset, recreate or replace the production database.
+
+Do not unnecessarily rewrite working functionality.
+
+Use backward-compatible changes wherever possible.
+
+Back up data before necessary migrations.
+
+Use isolated test accounts and test records.
+
+Do not publish, deploy or release the application without separate authorization.
+
+## Approval gate
+
+First produce:
+
+- Current architecture assessment.
+- Complete feature inventory.
+- Proposed changes.
+- Database impact.
+- Security implications.
+- Expected modified files.
+- Environment configuration requirements.
+- Testing strategy.
+- Risks and rollback plan.
+
+Then STOP and wait for my explicit approval.
+
+Do not start implementation during the inspection stage.
+
+---
+
+# PART 2: PIN HERE PAGE CLEANUP
+
+The Pin Here page should have one primary responsibility:
+
+**Capturing, saving and accessing customer locations.**
+
+Remove unnecessary information from this page.
+
+Specifically:
+
+- Remove sales information.
+- Remove delivery information.
+- Remove sales summaries.
+- Remove delivery summaries.
+- Remove unrelated business analytics.
+- Remove other information that distracts from location management.
+
+Do not delete the underlying sales or delivery functionality. These features belong on their respective pages.
+
+Keep the Pin Here interface clean and focused.
+
+Retain:
+- Location capture.
+- GPS permission status.
+- Manual coordinate entry.
+- Customer location saving.
+- Offline location access.
+- Pinned customer listing.
+
+## Rename Saved Locations
+
+Rename the list currently called `Saved Locations` to:
+
+**Pinned Customers**
+
+Apply this label consistently wherever the corresponding list is displayed.
+
+Preserve existing saved location records and their relationships.
+
+## All Customers pointer
+
+There is currently a pointer or indicator on the right that leads to the All Customers view.
+
+Retain this functionality.
+
+Do not remove or hide the pointer.
+
+It must remain clearly visible and lead to the Customers page.
+
+---
+
+# PART 3: NAVIGATION PANEL AND PAGE SCROLLING
+
+## A. Independent navigation scrolling
+
+The navigation panel must not move when the main page scrolls.
+
+Implement two independent scroll containers:
+
+1. Navigation panel.
+2. Main content area.
+
+Expected behavior:
+
+- Scrolling over the main content scrolls only the main content.
+- Scrolling over the navigation panel scrolls only the navigation panel when its contents exceed available height.
+- Neither container should unintentionally move the other.
+- The navigation panel should remain anchored to its viewport position.
+
+Use an appropriate fixed or sticky layout depending on the existing application architecture.
+
+Account for mobile and desktop behavior.
+
+## B. Sidebar visibility toggle
+
+Add a clearly identifiable control that allows users to hide and reveal the desktop sidebar.
+
+When hidden:
+- Main content should expand appropriately.
+- No unnecessary blank sidebar space should remain.
+- The toggle must remain accessible.
+
+When revealed:
+- The sidebar should return smoothly.
+- Existing navigation and active-page state must be preserved.
+
+On mobile, retain an appropriate compact navigation experience.
+
+## C. Persistent page headers
+
+All application pages must have a consistent layout architecture.
+
+The following elements should remain visible while users scroll through page content:
+
+- Page title.
+- Page description where applicable.
+- Search bar.
+- Filters.
+- Sorting controls.
+- Page-level actions.
+- Relevant summary controls.
+
+Only the main list, table or content area should scroll.
+
+Examples:
+
+Customers:
+- Page title remains fixed.
+- Search remains fixed.
+- Customer filters remain fixed.
+- Customer list scrolls independently.
+
+Products:
+- Page title and search remain fixed.
+- Product filters remain fixed.
+- Product list scrolls.
+
+Sales:
+- Page title, summary and tabs remain fixed.
+- Sales records scroll.
+
+Deliveries:
+- Page title and delivery filters remain fixed.
+- Delivery list scrolls.
+
+Apply this architecture to all existing and future pages through reusable layout components.
+
+Do not independently implement inconsistent sticky headers on every screen.
+
+Account for:
+- Mobile keyboards.
+- Browser viewport changes.
+- Safe areas.
+- Nested scrolling.
+- Modal overlays.
+- Sidebar height.
+- Small screens.
+
+---
+
+# PART 4: LIQUID GLASS VISIBILITY AND INTERACTION AUDIT
+
+Inspect the entire application.
+
+Every visible element must be distinguishable in both light and dark modes.
+
+Pay particular attention to:
+
+- Text.
+- Icons.
+- Buttons.
+- Dropdowns.
+- Input fields.
+- Search bars.
+- Selected options.
+- Unselected options.
+- Disabled controls.
+- Borders.
+- Glass surfaces.
+- Modal backdrops.
+- Tooltips.
+- Navigation items.
+- Map controls.
+- Empty states.
+- Loading indicators.
+- Validation messages.
+
+Do not assume that a component is visible merely because it technically exists.
+
+## Dropdown audit
+
+Physically or automatically interact with every dropdown and expandable control.
+
+Check:
+- Opening.
+- Closing.
+- Selected state.
+- Hover state.
+- Focus state.
+- Disabled state.
+- Menu positioning.
+- Clipping.
+- Layering.
+- Scroll behavior.
+- Text contrast.
+
+All dropdown menus must follow the Liquid Glass design system.
+
+Do not allow menus to appear as unrelated default browser controls.
+
+## Adjust Pin button
+
+Inspect the `Adjust Pin` button.
+
+It currently overlaps other application elements.
+
+Determine the actual cause.
+
+Check:
+- Positioning.
+- Z-index.
+- Parent stacking contexts.
+- Overflow behavior.
+- Responsive positioning.
+- Map container dimensions.
+- Floating control positioning.
+
+Fix the underlying layout problem.
+
+Do not merely move the button a few pixels.
+
+The button must remain accessible without covering important map content or other controls.
+
+---
+
+# PART 5: PREMIUM TRANSITIONS
+
+Improve transitions throughout the application.
+
+The interface should feel polished without becoming slow.
+
+Implement consistent transitions for:
+
+- Page changes.
+- Tab changes.
+- Navigation selection.
+- Modal opening and closing.
+- Dropdown opening and closing.
+- Sidebar expansion and collapse.
+- Customer detail navigation.
+- Form submission feedback.
+- Loading states.
+
+Target:
+
+- Fast interaction response.
+- Smooth visual movement.
+- Short transitions.
+- No unnecessary waiting.
+- No layout shifts.
+- No blocked user interactions.
+
+Use restrained easing and spring-like motion where appropriate.
+
+Prioritize operational efficiency during busy business periods.
+
+Respect reduced-motion accessibility settings.
+
+Optimize for lower-end Android devices, including the Redmi 13C.
+
+---
+
+# PART 6: SETTINGS NAVIGATION REDESIGN
+
+Currently, settings expand downwards within the Account page.
+
+Change this behavior.
+
+Instead, create a dedicated Settings landing page.
+
+The landing page should display individual setting categories as clearly distinguishable navigation items.
+
+When a user selects a category, open a separate settings page.
+
+Suggested structure:
+
+Settings:
+- General.
+- Notifications.
+- Location and Navigation.
+- Download Maps.
+- Privacy and Security.
+- Backup and Synchronization.
+- POS Mode Settings.
+- Account Preferences.
+
+Each settings page must have:
+
+- Clear title.
+- Back navigation.
+- Appropriate setting controls.
+- Save feedback where necessary.
+- Error handling.
+- Consistent Liquid Glass design.
+
+Do not display all settings in one excessively long accordion.
+
+Preserve all existing settings and their stored values.
+
+Only expose settings the authenticated user is authorized to manage.
+
+---
+
+# PART 7: ORGANIZATION, BUSINESS MEMBERSHIP AND USER ROLES
+
+This is an important architectural improvement.
+
+Simplify the organization's structure without weakening security.
+
+## A. Recommended underlying model
+
+Use one user account per person.
+
+A user may belong to multiple businesses.
+
+Each business has its own members and roles.
+
+The relationship should be:
+
+User Account → Business Membership → Business → Permissions
+
+Do not create separate user accounts for Owners, Staff and Riders.
+
+Do not treat the selected operating mode as a security permission.
+
+The actual permissions must always be enforced by the backend.
+
+## B. Business ownership
+
+A business has one or more explicitly authorized owners, subject to the existing ownership rules.
+
+An Owner can:
+- Manage the business profile.
+- View business-wide financial information.
+- Manage staff and riders.
+- Assign roles and permissions.
+- Manage products.
+- Manage customers.
+- Manage sales.
+- Manage deliveries.
+- Configure POS settings.
+- Access financial reports.
+- Configure business-wide settings.
+
+Preserve existing Owner and Admin distinctions where already implemented.
+
+Do not automatically grant Owner privileges to an Admin.
+
+## C. Staff
+
+Staff members belong to specific businesses.
+
+Their permissions should be explicitly defined.
+
+Examples:
+- View customers.
+- Add customers.
+- Edit customers.
+- Record sales.
+- View products.
+- Manage inventory.
+- Create orders.
+- View deliveries.
+- Update assigned delivery information.
+
+Do not automatically grant Staff access to:
+- Business ownership.
+- Business financial configuration.
+- POS escape password management.
+- Other businesses' records.
+- Restricted financial reports.
+
+## D. Riders
+
+Riders should only access the information necessary to perform their assigned delivery work.
+
+Examples:
+- Assigned deliveries.
+- Customer delivery locations.
+- Relevant customer contact details.
+- Delivery instructions.
+- Delivery status updates.
+- Navigation.
+
+Riders should not automatically have access to:
+- Complete customer databases.
+- Business-wide sales.
+- Profit and loss reports.
+- Expenses.
+- POS settings.
+- Owner controls.
+
+## E. Operating mode selector
+
+Add an operating context selector.
+
+The available contexts should be:
+
+1. Business Owner.
+2. Staff.
+3. Rider.
+
+However, implement this carefully.
+
+A user may have different roles in different businesses.
+
+The selector should not grant privileges.
+
+It should simply help the user identify which part of DeliverPin they want to work in.
+
+The backend must verify the user's actual membership and permissions for every selected business.
+
+### Expected behavior
+
+When Business Owner is selected:
+- Show businesses the user owns or is authorized to manage as an Owner.
+- Show relevant business management options.
+- Allow selection of a business.
+- Display the appropriate business dashboard.
+
+When Staff is selected:
+- Show businesses where the user has an active Staff membership.
+- Allow selection of the business.
+- Display only the functionality permitted by that membership.
+
+When Rider is selected:
+- Show businesses where the user has an active Rider membership.
+- Allow selection of the business.
+- Display assigned deliveries and relevant rider functionality.
+
+If a user has no memberships in a particular mode, display a clear empty state.
+
+Do not show businesses merely because their names are known to the user.
+
+## F. Security requirements
+
+Enforce:
+- Business membership verification.
+- Role-based authorization.
+- Record-level business isolation.
+- Permission checks on every protected API.
+- Secure invitation acceptance.
+- Revocation of access when membership is revoked.
+
+Changing the operating mode must never change the user's actual authorization.
+
+Use the authenticated user ID and verified business membership as the basis of authorization.
+
+---
+
+# PART 8: EMAIL INVITATION ACCEPTANCE AND APP DOWNLOAD
+
+Improve the invitation workflow.
+
+The desired experience is:
+
+1. An authorized Owner or Admin invites a person using their email address.
+2. The invited person receives the invitation email.
+3. They click the invitation link.
+4. If DeliverPin is installed, the link should open the relevant app invitation screen when supported.
+5. If DeliverPin is not installed, the link should open a browser landing page.
+6. The browser landing page explains which business is inviting the person.
+7. The person signs in or creates a DeliverPin account using the invited Gmail address.
+8. The system verifies that the authenticated email matches the invitation's intended recipient.
+9. The person explicitly accepts the invitation.
+10. The backend securely activates the appropriate business membership and assigned role.
+11. The user sees a confirmation that they have joined the business.
+12. The page offers an orange DeliverPin download button.
+
+### Important invitation safeguards
+
+- Invitation tokens must be cryptographically secure.
+- Tokens must expire.
+- Tokens must be single-use.
+- Invitations must be revocable.
+- The intended recipient must be verified.
+- The assigned role must come from the backend invitation record.
+- Users must not be able to modify their own role.
+- An invitation must not provide access to another business.
+- Acceptance must be atomic to prevent duplicate membership creation.
+
+Do not expose sensitive business information before authentication.
+
+## Download prompt
+
+After successful acceptance, display a short message explaining that installing DeliverPin provides offline access to relevant business information.
+
+Use wording similar to:
+
+"Install DeliverPin to access your customers, pinned locations and relevant business information even when you're offline."
+
+Use a prominent orange button consistent with DeliverPin branding.
+
+Only show a working download link.
+
+Do not invent a Play Store URL or APK URL.
+
+If public distribution is not yet configured, clearly indicate that the download option is not currently available.
+
+Do not make the user download the application before they can accept an invitation.
+
+---
+
+# PART 9: USER-FRIENDLY ERROR HANDLING AND BUG REPORTING
+
+Improve the way DeliverPin communicates errors.
+
+The application should never expose technical error messages to ordinary users.
+
+For example, avoid displaying:
+- Database errors.
+- SQL errors.
+- Stack traces.
+- Internal API messages.
+- Raw authentication failures.
+- Developer terminology.
+- Unnecessary infrastructure details.
+
+Instead, explain:
+
+1. What the user was trying to do.
+2. What happened in simple language.
+3. What they should do next.
+
+Example:
+
+Technical situation: Network request failed.
+
+User-facing message:
+
+"We couldn't save this information. Check your internet connection and try again. Your saved information has not been deleted."
+
+Another example:
+
+"Your location could not be captured. Please enable location access or enter the coordinates manually."
+
+Do not claim information has been saved if the save operation failed.
+
+Do not discard unsynchronized data.
+
+## A. Internal error identification
+
+Generate a unique, non-sensitive error reference code for unexpected failures.
+
+Example:
+
+`DP-ERR-2026-000123`
+
+Use the actual generated code, not a hardcoded example.
+
+Record appropriate diagnostic information securely on the backend.
+
+Never expose passwords, access tokens, private customer information or other secrets in logs.
+
+## B. Report a problem feature
+
+Add a visible `Report a Problem` option.
+
+Make it accessible from:
+- Account.
+- Help and Support.
+- Relevant error messages.
+
+The reporting workflow should allow the user to:
+
+1. Describe what went wrong.
+2. Attach screenshots.
+3. Attach screen recordings where supported.
+4. Include the automatically generated error reference code.
+5. Review the report.
+6. Send the report.
+
+Allow multiple screenshots.
+
+Validate attachment sizes and supported formats.
+
+Compress large images where appropriate.
+
+Provide clear upload progress and failure feedback.
+
+## C. Email support
+
+Provide an option to report the problem through email.
+
+The email subject should include:
+
+`Re: [GENERATED ERROR CODE]`
+
+The email body should contain:
+- Short description.
+- Error reference code.
+- Date and time.
+- Application version.
+- Relevant screen.
+- User-provided description.
+
+Where possible, attach the selected screenshots and screen recording.
+
+Do not assume that a basic `mailto:` link can automatically attach files.
+
+Use an appropriate native share or email composition mechanism that actually supports attachments.
+
+If automatic attachments are unavailable:
+- Preserve the report.
+- Allow the user to save or share the attachments separately.
+- Explain the limitation simply.
+- Never silently discard attachments.
+
+The support email address must come from an explicitly configured application setting.
+
+Do not invent one.
+
+## D. Internal report handling
+
+Where technically practical, also support submitting the report directly to DeliverPin's backend.
+
+The backend should:
+- Store the report securely.
+- Associate it with the error reference.
+- Record relevant application diagnostics.
+- Restrict access to authorized support personnel.
+
+Do not expose one user's reports to another user.
+
+---
+
+# PART 10: BULK CSV IMPORT AND EXPORT
+
+Add a bulk data management feature.
+
+Users should be able to import:
+- Products.
+- Customers.
+- Sales records.
+
+The application should also generate downloadable CSV templates.
+
+Do not require users to guess column names or formatting.
+
+## A. Template generation
+
+Provide separate downloadable templates for:
+
+1. Customers.
+2. Products.
+3. Historical sales.
+
+Each template should contain:
+- Column headers.
+- Required fields.
+- Optional fields.
+- Example rows.
+- Instructions.
+- Valid data formats.
+
+Generate templates from the actual application data model.
+
+Do not invent fields that the database cannot support.
+
+## B. Product template
+
+Support relevant fields such as:
+
+- Product name.
+- SKU or product code.
+- Barcode, where supported.
+- Category.
+- Unit of measurement.
+- Purchase cost per unit.
+- Selling price per unit.
+- Opening stock quantity.
+- Reorder threshold.
+- Supplier information, where supported.
+- Product description.
+
+Purchase cost and selling price must be stored separately.
+
+Do not confuse revenue with profit.
+
+## C. Customer template
+
+Support:
+
+- Customer name.
+- Business name, if applicable.
+- Primary phone.
+- Alternative phone.
+- Email.
+- Area or neighbourhood.
+- Physical address.
+- Location description.
+- GPS latitude.
+- GPS longitude.
+- Customer category.
+- Notes.
+
+Preserve existing customer identifiers and location relationships.
+
+Do not create duplicate customers unnecessarily.
+
+## D. Historical sales template
+
+Support:
+
+- Sale reference.
+- Sale date.
+- Customer reference or identifier.
+- Product identifier.
+- Quantity.
+- Unit selling price.
+- Discount.
+- Payment method.
+- Payment status.
+- Relevant notes.
+
+Support multiple products within one sale through a consistent transaction and line-item structure.
+
+Do not assume that every historical sale has complete cost information.
+
+Missing cost information must be identified instead of silently inventing profit figures.
+
+## E. Import workflow
+
+Use this workflow:
+
+1. Download template.
+2. Fill in spreadsheet.
+3. Upload CSV.
+4. Validate file.
+5. Preview records.
+6. Identify errors.
+7. Identify potential duplicates.
+8. Show a summary of records to be created or updated.
+9. Ask for confirmation.
+10. Import.
+11. Provide an import report.
+
+The preview must distinguish:
+- Valid records.
+- Invalid records.
+- Duplicate records.
+- Existing records to update.
+- Records requiring user attention.
+
+Do not partially import a file without clearly reporting what happened.
+
+Use transactional processing or a safe staged-import mechanism.
+
+## F. Security
+
+- Validate every imported field on the backend.
+- Enforce business ownership and membership permissions.
+- Prevent cross-business imports.
+- Prevent formula injection when exporting CSV.
+- Handle commas, quotes, newlines and UTF-8 correctly.
+- Apply file size limits.
+- Prevent malicious file uploads.
+- Do not trust frontend validation.
+
+Provide an import history showing the result of previous imports.
+
+---
+
+# PART 11: INVENTORY, COSTS AND FINANCIAL ANALYSIS
+
+DeliverPin must support meaningful business financial analysis.
+
+Products should have both purchase cost and selling price.
+
+Track inventory movements rather than relying only on a manually edited stock number.
+
+Record:
+- Opening stock.
+- Purchases.
+- Sales.
+- Returns.
+- Damaged goods.
+- Stock adjustments.
+- Closing stock.
+
+Where applicable, preserve the historical unit cost used when recording a sale.
+
+Do not recalculate historical profit using a newly edited product purchase cost.
+
+Support an appropriate cost valuation method, such as weighted average cost, after inspecting the existing inventory model.
+
+Do not silently mix different cost valuation methods.
+
+## Financial calculations
+
+Distinguish:
+
+**Gross sales:** Total sales before deductions.
+
+**Net sales:** Sales after discounts and applicable returns.
+
+**Cost of Goods Sold (COGS):** Cost attributable to products actually sold.
+
+**Gross profit:** Net sales minus COGS.
+
+**Operating expenses:** Business operating costs.
+
+**Operating profit:** Gross profit minus operating expenses, subject to the application's defined accounting treatment.
+
+**Outstanding receivables:** Amounts customers still owe.
+
+**Cash collected:** Actual money received.
+
+**Inventory value:** Value of stock on hand using the selected costing method.
+
+Clearly distinguish cash flow from accounting profit.
+
+Do not classify unpaid credit sales as collected cash.
+
+Do not count expenses twice.
+
+Do not invent missing historical purchase costs.
+
+Clearly mark incomplete financial data.
+
+---
+
+# PART 12: EXPENSE MANAGEMENT
+
+Add an Expenses section.
+
+It should be accessible from the business financial management area.
+
+Allow authorized users to record:
+
+- Expense name.
+- Expense category.
+- Amount.
+- Date.
+- Payment method.
+- Supplier or recipient.
+- Description.
+- Reference number.
+- Optional receipt photograph or document.
+
+Suggested categories:
+
+- Rent.
+- Transport.
+- Fuel.
+- Utilities.
+- Salaries.
+- Packaging.
+- Marketing.
+- Repairs.
+- Communication.
+- Bank and transaction charges.
+- Other expenses.
+
+Allow users to:
+- Add expenses.
+- Edit authorized expense records.
+- View expense history.
+- Filter by date.
+- Filter by category.
+- View totals.
+- Attach receipts.
+
+Do not grant Riders access to business-wide expense records.
+
+Staff access should be explicitly permission-controlled.
+
+---
+
+# PART 13: POINT OF SALE MODE
+
+Add a prominent `POS Mode` button on the Sales & Orders page.
+
+Use the position indicated in my supplied screenshot.
+
+The button should be visually distinct but must not interfere with other controls.
+
+POS Mode is a dedicated operational interface for quickly recording incoming sales.
+
+It should reduce the number of interactions required to complete a sale.
+
+## A. POS mode activation
+
+When activated:
+- Enter a dedicated POS interface.
+- Simplify navigation.
+- Prioritize product selection and payment.
+- Minimize unnecessary information.
+- Provide a clear indication that POS Mode is active.
+- Preserve the current business context.
+- Work offline where authorized data is available.
+
+POS Mode must be device-local.
+
+Activating POS Mode on one device must not activate it on other devices.
+
+Do not synchronize the active POS lock state to the cloud.
+
+## B. POS transaction interface
+
+Design the interface around rapid sales recording.
+
+Suggested layout:
+
+**Main product area**
+- Product search.
+- Barcode scanning where supported.
+- Product categories.
+- Frequently sold products.
+- Product cards.
+- Available stock indicators.
+- Quick product selection.
+
+**Current sale area**
+- Selected products.
+- Quantity controls.
+- Unit prices.
+- Line discounts.
+- Subtotals.
+- Total amount.
+- Remove item.
+- Clear sale.
+
+**Customer area**
+- Walk-in customer option.
+- Existing customer selection.
+- Customer search by name.
+- Customer search by phone.
+- Quick customer creation where permitted.
+
+**Payment area**
+- Cash.
+- M-Pesa.
+- Bank transfer.
+- Credit or pay later, if permitted.
+- Split payments where supported.
+- Amount received.
+- Balance due.
+- Change due.
+
+**Completion**
+- Confirm sale.
+- Generate transaction reference.
+- Update inventory.
+- Update customer account where relevant.
+- Generate receipt.
+- Offer receipt sharing or printing where supported.
+
+Do not force users to fill in unnecessary customer details for every walk-in sale.
+
+## C. Fast transaction workflow
+
+Optimize for busy business periods.
+
+A preferred workflow:
+
+1. Open POS Mode.
+2. Search for or select products.
+3. Adjust quantities.
+4. Select or search for customer.
+5. Select payment method.
+6. Enter payment amount where applicable.
+7. Complete sale.
+
+The interface should minimize unnecessary screens and confirmation dialogs.
+
+Allow keyboard shortcuts on desktop where practical.
+
+Support touch-friendly product selection on mobile and tablets.
+
+## D. Customer search
+
+When the user clicks the customer selector, display a searchable dropdown.
+
+Allow the user to:
+- Type a customer's name.
+- Search by phone.
+- Select an existing customer.
+- Choose Walk-in Customer.
+- Create a new customer if authorized.
+
+Search results should appear as the user types.
+
+Do not require users to scroll through the entire customer list.
+
+Do not expose customers from other businesses.
+
+## E. Offline POS operation
+
+POS must work when internet connectivity is unavailable, provided the device has the required authorized business data.
+
+Offline sales must:
+- Be saved persistently.
+- Receive unique transaction identifiers.
+- Enter a synchronization queue.
+- Avoid duplicate submission.
+- Preserve payment information.
+- Preserve historical product prices and costs.
+- Synchronize when connectivity returns.
+
+Never display a sale as successfully synchronized until the backend confirms it.
+
+Clearly distinguish:
+- Saved locally.
+- Awaiting synchronization.
+- Synchronized.
+- Synchronization failed.
+
+Do not lose completed sales when the application closes unexpectedly.
+
+## F. POS receipts
+
+Support receipts containing:
+- Business identity.
+- Business contact details.
+- Sale reference.
+- Date and time.
+- Items.
+- Quantities.
+- Unit prices.
+- Discounts.
+- Total.
+- Payment method.
+- Amount paid.
+- Outstanding balance where applicable.
+
+Allow printing or sharing where supported.
+
+---
+
+# PART 14: POS MODE SECURITY AND DEVICE-LOCAL LOCK
+
+Add a dedicated `POS Mode Settings` section.
+
+This section should only be accessible to the Business Owner or another explicitly authorized administrator.
+
+Include:
+
+- Enable POS Mode.
+- Configure POS escape password.
+- Change POS escape password.
+- Reset POS escape password through Owner authentication.
+- Configure permitted POS functions.
+- Configure whether Staff can enter POS Mode.
+- Configure permitted payment methods.
+- Configure receipt preferences.
+
+## A. Escape password
+
+The escape password is required to leave locked POS Mode.
+
+Security requirements:
+
+- Never display the stored password.
+- Never expose it to Staff or Riders.
+- Never store it in plaintext.
+- Store only an appropriately salted password hash.
+- Apply secure verification.
+- Apply attempt throttling.
+- Introduce temporary lockout after repeated failed attempts.
+- Do not synchronize the actual password or its plaintext representation.
+
+## B. Device-local state
+
+The POS lock must belong to the device currently in use.
+
+For example:
+- A laptop enters POS Mode.
+- That laptop remains locked in POS Mode.
+- A phone using the same business account is not automatically locked.
+- Another device does not inherit the lock state.
+
+Store the local lock state in secure device-local persistent storage.
+
+Do not synchronize it to the cloud.
+
+The lock must continue working offline.
+
+Do not rely only on an ordinary browser session variable or temporary React state.
+
+## C. Important security distinction
+
+The POS escape password must not become a replacement for account authentication.
+
+It is a local operational lock.
+
+The user must still have valid business membership and authorized POS permissions.
+
+A Staff member may use POS if explicitly authorized, but must not be able to retrieve, change or reset the Owner's escape password.
+
+The Owner should configure or reset the password through authenticated Owner access.
+
+If an Owner reset requires internet connectivity, provide a clearly explained recovery procedure rather than silently bypassing the lock.
+
+## D. Device limitations
+
+Inspect the actual Android and browser storage capabilities.
+
+For Android, use appropriate secure local storage.
+
+For web, investigate an appropriate secure local mechanism and its limitations.
+
+Do not claim that a browser-only password lock provides the same physical security as a native device-level lock.
+
+Clearly document what happens if:
+- Local application data is cleared.
+- The application is uninstalled.
+- The device is lost.
+- The browser storage is cleared.
+- The user signs out.
+- The device is offline.
+- The password is forgotten.
+
+Never silently disable the lock because an error occurred.
+
+---
+
+# PART 15: DELIVERIES MAP AND NAVIGATION
+
+Improve the Deliveries page map.
+
+## A. Expandable map
+
+Add a map expansion control.
+
+Users should be able to:
+- View the map in its normal layout.
+- Expand it into a large navigation workspace.
+- Collapse it again.
+- Continue accessing delivery information.
+
+The expanded map must not make essential delivery controls inaccessible.
+
+## B. Map provider selection
+
+Provide a clear choice between:
+
+1. DeliverPin map.
+2. Google Maps.
+
+The choice should be available from the navigation interface.
+
+Where technically supported, allow users to navigate within DeliverPin rather than automatically opening another application.
+
+## C. Google Maps inside DeliverPin
+
+Investigate whether Google Maps can be rendered within the existing application.
+
+Consider the appropriate Google Maps SDK or JavaScript API.
+
+Identify:
+- API key requirements.
+- Billing requirements.
+- Platform restrictions.
+- Android WebView compatibility.
+- Licensing and usage requirements.
+
+Do not activate paid services or introduce external billing without my approval.
+
+If Google Maps cannot be embedded under the current configuration, provide a reliable alternative.
+
+## D. DeliverPin navigation
+
+The DeliverPin map must support actual navigation functionality.
+
+Distinguish:
+- Map display.
+- Route calculation.
+- Turn-by-turn navigation.
+- Offline map viewing.
+- Offline routing.
+
+Do not claim that offline navigation works if only map tiles have been downloaded.
+
+Use actual road network routing data where offline routing is supported.
+
+Preserve the customer's saved delivery coordinates.
+
+Do not replace customer destinations with temporary GPS positions.
+
+---
+
+# PART 16: SALES, ORDERS AND DELIVERY INTEGRATION
+
+Do not treat sales and deliveries as unrelated transactions.
+
+A business should be able to record a sale and determine how the customer receives the goods.
+
+Support relevant fulfilment options:
+
+- Customer collects.
+- Business delivery.
+- Scheduled delivery.
+- Assigned rider delivery.
+
+A sale may create an order.
+
+An order may create a delivery.
+
+However, do not automatically create duplicate financial transactions.
+
+Maintain clear relationships between:
+- Customer.
+- Sale.
+- Order.
+- Product line items.
+- Payment.
+- Delivery.
+- Rider.
+- Inventory movement.
+
+A delivery status update must not accidentally record another sale.
+
+A payment update must not create another order.
+
+Preserve historical transaction records.
+
+---
+
+# PART 17: APPLICATION-WIDE TESTING
+
+Test every feature and every visible control.
+
+## UI tests
+
+- Every page.
+- Every navigation item.
+- Every button.
+- Every dropdown.
+- Every modal.
+- Every form.
+- Every setting.
+- Every tab.
+- Sidebar toggle.
+- Sticky headers.
+- Independent scrolling.
+- Light mode.
+- Dark mode.
+
+## Functional tests
+
+- Customer creation and editing.
+- Product creation and editing.
+- CSV imports.
+- Sales recording.
+- Customer selection and search.
+- Expense recording.
+- Inventory updates.
+- Profit calculations.
+- Order creation.
+- Delivery creation.
+- Rider assignment.
+- POS activation and exit.
+- POS password verification.
+- Offline POS.
+- Synchronization.
+- Invitation acceptance.
+- Business switching.
+- Role restrictions.
+- Bug reporting.
+
+## Security tests
+
+- Cross-business data access.
+- Unauthorized Owner operations.
+- Staff permission restrictions.
+- Rider restrictions.
+- POS password exposure.
+- Invitation token reuse.
+- Expired invitations.
+- Direct API authorization.
+- CSV import authorization.
+- Local POS lock behavior.
+
+## Device tests
+
+Distinguish:
+- Automated tests.
+- Simulated tests.
+- Browser tests.
+- Physical Android device tests.
+- Emulator tests.
+
+Do not claim hardware features have passed without actual device or suitable emulator evidence.
+
+Mark inaccessible tests as BLOCKED.
+
+---
+
+# PART 18: FINAL PRODUCT OBJECTIVE
+
+DeliverPin must remain a delivery-first business platform.
+
+Its main purpose is to help businesses manage their regular customers, their saved locations, their orders and their riders.
+
+The POS, inventory and financial capabilities should extend this purpose rather than overwhelm it.
+
+The application should provide:
+
+**For Business Owners**
+- Complete business visibility.
+- Customer management.
+- Staff and rider management.
+- Product and inventory management.
+- POS and sales.
+- Expenses.
+- Profit and loss.
+- Delivery management.
+- Business analytics.
+
+**For Staff**
+- Access to assigned business operations.
+- Customer management where authorized.
+- Sales recording where authorized.
+- Inventory and order operations where authorized.
+
+**For Riders**
+- Assigned deliveries.
+- Customer destination information.
+- Navigation.
+- Delivery status updates.
+
+All access must be determined by verified business membership and permissions.
+
+The UI must be premium, efficient and consistent.
+
+The data model must be reliable.
+
+The financial calculations must be accurate.
+
+The offline workflows must be dependable.
+
+The application must remain usable during busy business operations.
+
+## FINAL INSTRUCTION
+
+Do not begin implementation immediately.
+
+First inspect the existing application and produce a structured technical plan.
+
+Identify which requirements already exist, which require modification, which require new implementation and which depend on external services.
+
+Pay particular attention to the proposed organization model, POS security, offline transaction handling, financial data integrity and map integration.
+
+Identify requirements that should be implemented in separate phases to avoid destabilizing the existing application.
+
+Present the proposed architecture, database impact, security controls, modified files, testing strategy and risks.
+
+Then STOP and wait for my explicit approval.
+
+No production data changes, deployments, publications or releases without separate authorization.

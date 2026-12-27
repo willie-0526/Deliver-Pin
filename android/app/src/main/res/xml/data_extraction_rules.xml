@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+ (API 31+) extraction rules for DeliverPin.
+  WHY THIS FILE EXISTS (non-redundant with android:allowBackup="false"):
+  - android:allowBackup="false" blocks cloud backup/restore, including API <= 30.
+  - On API 31+, device-to-device (D2D) transfer can still copy app files unless
+    explicitly excluded here via <device-transfer>.
+  - backup_rules.xml (API <= 30) is intentionally omitted as redundant.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="deliverpin_pos_sec_meta.xml" />
+        <exclude domain="file" path="pos_security" />
+        <exclude domain="file" path="pos_security/" />
+        <exclude domain="database" path="deliverpin_pos_sec_web" />
+    </device-transfer>
+</data-extraction-rules>

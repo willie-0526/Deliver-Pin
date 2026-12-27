@@ -1,0 +1,6 @@
+{
+  "name": "DeliverPin",
+  "description": "Find. Pin. Deliver. Location-centred business management, customer pinning, delivery routing, and dispatch operations.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

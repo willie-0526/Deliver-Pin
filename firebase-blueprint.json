@@ -1,0 +1,283 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile document.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "Business": {
+      "title": "Business",
+      "description": "Core business record defining ownership and dispatch expiry defaults.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "currency": { "type": "string", "maxLength": 12 },
+        "dispatchExpirySeconds": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "name", "ownerUid", "currency", "dispatchExpirySeconds"]
+    },
+    "BusinessMembership": {
+      "title": "BusinessMembership",
+      "description": "Authoritative role and permission binding between a user and a business.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 260 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["owner", "staff", "rider"] },
+        "status": { "type": "string", "enum": ["active", "deactivated"] },
+        "invitationId": { "type": "string", "maxLength": 128 },
+        "onboardingCompleted": { "type": "boolean" }
+      },
+      "required": ["id", "businessId", "uid", "email", "role", "status"]
+    },
+    "BusinessInvitation": {
+      "title": "BusinessInvitation",
+      "description": "Owner-issued email invitation granting staff or rider membership upon explicit acceptance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "inviteeEmail": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["staff", "rider"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "expired", "revoked"] },
+        "tokenHash": { "type": "string", "maxLength": 64 },
+        "codeHash": { "type": "string", "maxLength": 64 },
+        "expiresAt": { "type": "number" }
+      },
+      "required": ["id", "businessId", "inviteeEmail", "role", "status", "expiresAt"]
+    },
+    "InvitationPreview": {
+      "title": "InvitationPreview",
+      "description": "Minimal non-PII invitation preview keyed strictly by SHA-256 token or invitation code hash.",
+      "type": "object",
+      "properties": {
+        "tokenHash": { "type": "string", "maxLength": 64 },
+        "entryType": { "type": "string", "enum": ["token", "code"] },
+        "invitationId": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 160 },
+        "invitedByName": { "type": "string", "maxLength": 160 },
+        "roleLabel": { "type": "string", "maxLength": 40 },
+        "maskedEmail": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "expired", "revoked"] },
+        "expiresAt": { "type": "number" }
+      },
+      "required": ["tokenHash", "invitationId", "businessId", "businessName", "roleLabel", "status", "expiresAt"]
+    },
+    "InvitationAuditEvent": {
+      "title": "InvitationAuditEvent",
+      "description": "Append-only invitation lifecycle audit entry without plaintext tokens.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "invitationId": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "enum": ["created", "renewed", "accepted", "declined", "revoked", "expired"] },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["id", "businessId", "invitationId", "action", "actorUid", "timestamp"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Business-scoped customer contact and saved GPS location pin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "hasPin": { "type": "boolean" }
+      },
+      "required": ["id", "businessId", "name", "hasPin"]
+    },
+    "LocationPhoto": {
+      "title": "LocationPhoto",
+      "description": "Compressed customer location/landmark JPEG stored separately from frequently updated customer records.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "dataUrl": { "type": "string", "maxLength": 360000 },
+        "thumbnailDataUrl": { "type": "string", "maxLength": 40000 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg"] },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "originalBytes": { "type": "number" },
+        "compressedBytes": { "type": "number" },
+        "uploadedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "version": { "type": "number" }
+      },
+      "required": ["id", "customerId", "businessId", "dataUrl", "thumbnailDataUrl", "mimeType", "compressedBytes"]
+    },
+    "Delivery": {
+      "title": "Delivery",
+      "description": "First-class delivery record preserving an immutable destination snapshot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "status": {
+          "type": "string",
+          "enum": ["unassigned", "assigned", "pending_acceptance", "accepted", "in_progress", "completed", "cancelled", "expired", "reassigned"]
+        }
+      },
+      "required": ["id", "businessId", "customerId", "status"]
+    },
+    "DeliveryDispatch": {
+      "title": "DeliveryDispatch",
+      "description": "Simultaneous broadcast dispatch record supporting atomic first-accept winning.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "deliveryId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["open", "accepted", "all_declined", "expired", "cancelled"] },
+        "expirySeconds": { "type": "number" },
+        "expiresAt": { "type": "number" }
+      },
+      "required": ["id", "businessId", "deliveryId", "status", "expirySeconds", "expiresAt"]
+    },
+    "InventoryMovement": {
+      "title": "InventoryMovement",
+      "description": "Append-only stock ledger entry preserving historical unit cost snapshots.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["opening_stock", "purchase", "sale", "customer_return", "damaged", "adjustment"] },
+        "quantityDelta": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "actorUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "businessId", "productId", "type", "quantityDelta", "actorUid"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Business operating expense record tracked in exact minor units (KES cents).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 60 },
+        "amountMinor": { "type": "number" },
+        "expenseDate": { "type": "number" },
+        "description": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["id", "businessId", "name", "category", "amountMinor", "expenseDate"]
+    },
+    "CsvImportRecord": {
+      "title": "CsvImportRecord",
+      "description": "Append-only audit record summarizing a CSV import batch.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "entityType": { "type": "string", "enum": ["products", "customers", "historical_sales"] },
+        "fileName": { "type": "string", "maxLength": 160 },
+        "totalRows": { "type": "number" },
+        "importedCount": { "type": "number" },
+        "skippedCount": { "type": "number" },
+        "errorCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "partial", "failed"] },
+        "importedByUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "businessId", "entityType", "fileName", "status", "importedByUid"]
+    },
+    "SupportReport": {
+      "title": "SupportReport",
+      "description": "Restricted problem report with sanitized diagnostics and DP-ERR reference code.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "errorCode": { "type": "string", "maxLength": 24 },
+        "userUid": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "enum": ["bug", "sync", "pos", "delivery", "account", "other"] },
+        "description": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["id", "errorCode", "userUid", "category", "description"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles."
+    },
+    "/memberships/{membershipId}": {
+      "schema": { "$ref": "#/entities/BusinessMembership" },
+      "description": "User-to-business membership directory scoped by uid."
+    },
+    "/invitationPreviews/{tokenHash}": {
+      "schema": { "$ref": "#/entities/InvitationPreview" },
+      "description": "Non-PII invitation preview lookup keyed by SHA-256 token hash (get only, no list)."
+    },
+    "/invitations/{invitationId}": {
+      "schema": { "$ref": "#/entities/BusinessInvitation" },
+      "description": "Cross-business invitation lookup for invited users."
+    },
+    "/businesses/{businessId}/invitationAuditLogs/{eventId}": {
+      "schema": { "$ref": "#/entities/InvitationAuditEvent" },
+      "description": "Append-only owner-readable invitation lifecycle audit events."
+    },
+    "/businesses/{businessId}": {
+      "schema": { "$ref": "#/entities/Business" },
+      "description": "Business root documents isolated by membership."
+    },
+    "/businesses/{businessId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/BusinessMembership" },
+      "description": "Authoritative business member records for RBAC."
+    },
+    "/businesses/{businessId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer directory and GPS pins."
+    },
+    "/businesses/{businessId}/locationPhotos/{photoId}": {
+      "schema": { "$ref": "#/entities/LocationPhoto" },
+      "description": "Dedicated customer location photo documents with business-level RBAC."
+    },
+    "/businesses/{businessId}/deliveries/{deliveryId}": {
+      "schema": { "$ref": "#/entities/Delivery" },
+      "description": "Deliveries with immutable destination snapshots."
+    },
+    "/businesses/{businessId}/dispatches/{dispatchId}": {
+      "schema": { "$ref": "#/entities/DeliveryDispatch" },
+      "description": "Active and historical simultaneous dispatch records."
+    },
+    "/businesses/{businessId}/inventoryMovements/{movementId}": {
+      "schema": { "$ref": "#/entities/InventoryMovement" },
+      "description": "Append-only stock ledger entries preserving unit cost snapshots."
+    },
+    "/businesses/{businessId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Business operating expenses gated by Owner, canManageExpenses, or canViewFinancialReports."
+    },
+    "/businesses/{businessId}/csvImports/{importId}": {
+      "schema": { "$ref": "#/entities/CsvImportRecord" },
+      "description": "Append-only CSV import audit history."
+    },
+    "/supportReports/{reportId}": {
+      "schema": { "$ref": "#/entities/SupportReport" },
+      "description": "Restricted problem reports readable only by creator (no public list)."
+    }
+  }
+}

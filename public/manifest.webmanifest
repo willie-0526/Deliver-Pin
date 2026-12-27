@@ -1,0 +1,38 @@
+{
+  "id": "/",
+  "name": "DeliverPin",
+  "short_name": "DeliverPin",
+  "description": "Find. Pin. Deliver. Location-centred business management, delivery routing, and dispatch operations.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0A1C3F",
+  "theme_color": "#0A1C3F",
+  "icons": [
+    {
+      "src": "/assets/branding/deliverpin_icon_192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/branding/deliverpin_icon_512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/branding/deliverpin_icon_maskable_192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/assets/branding/deliverpin_icon_maskable_512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

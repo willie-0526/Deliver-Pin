@@ -1,0 +1,815 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isNonNegNumber(v) {
+      return v is number && v >= 0;
+    }
+
+    function isBoundedStr(v, maxLen) {
+      return v is string && v.size() <= maxLen;
+    }
+
+    function memberPath(businessId, uid) {
+      return /databases/$(database)/documents/businesses/$(businessId)/members/$(uid);
+    }
+
+    function invitationPath(invitationId) {
+      return /databases/$(database)/documents/invitations/$(invitationId);
+    }
+
+    function hasActiveMembership(businessId) {
+      return isSignedIn()
+        && exists(memberPath(businessId, request.auth.uid))
+        && get(memberPath(businessId, request.auth.uid)).data.status == 'active';
+    }
+
+    function memberRole(businessId) {
+      return get(memberPath(businessId, request.auth.uid)).data.role;
+    }
+
+    function isBusinessOwner(businessId) {
+      return hasActiveMembership(businessId) && memberRole(businessId) == 'owner';
+    }
+
+    function isBusinessStaffOrOwner(businessId) {
+      return hasActiveMembership(businessId) && (memberRole(businessId) == 'owner' || memberRole(businessId) == 'staff');
+    }
+
+    function isBusinessRider(businessId) {
+      return hasActiveMembership(businessId) && memberRole(businessId) == 'rider';
+    }
+
+    function staffHasPermission(businessId, permKey) {
+      return hasActiveMembership(businessId)
+        && (
+          memberRole(businessId) == 'owner'
+          || (
+            memberRole(businessId) == 'staff'
+            && get(memberPath(businessId, request.auth.uid)).data.get('permissions', {}).get(permKey, false) == true
+          )
+        );
+    }
+
+    function hasValidAcceptedInvitation(businessId, role, invitationId, email) {
+      return invitationId is string
+        && isValidId(invitationId)
+        && exists(invitationPath(invitationId))
+        && get(invitationPath(invitationId)).data.status == 'pending'
+        && get(invitationPath(invitationId)).data.expiresAt > request.time.toMillis()
+        && getAfter(invitationPath(invitationId)).data.status == 'accepted'
+        && getAfter(invitationPath(invitationId)).data.acceptedByUid == request.auth.uid
+        && getAfter(invitationPath(invitationId)).data.businessId == businessId
+        && getAfter(invitationPath(invitationId)).data.role == role
+        && getAfter(invitationPath(invitationId)).data.inviteeEmail.lower() == request.auth.token.email.lower()
+        && getAfter(invitationPath(invitationId)).data.inviteeEmail.lower() == email.lower()
+        && getAfter(invitationPath(invitationId)).data.permissions == incoming().permissions;
+    }
+
+    function canRiderKeepOrTransitionActiveDelivery(businessId) {
+      return incoming().activeDeliveryId == existing().activeDeliveryId
+        || (
+          existing().activeDeliveryId == null
+          && incoming().activeDeliveryId is string
+          && isValidId(incoming().activeDeliveryId)
+          && getAfter(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(incoming().activeDeliveryId)).data.assignedToUid == request.auth.uid
+        )
+        || (
+          existing().activeDeliveryId is string
+          && incoming().activeDeliveryId == null
+          && getAfter(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(existing().activeDeliveryId)).data.status in ['completed', 'cancelled']
+        );
+    }
+
+    // --- Private User Profiles (PII isolated to owner UID) ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().uid == request.auth.uid
+        && isBoundedStr(incoming().email, 160)
+        && isBoundedStr(incoming().displayName, 160);
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().uid == existing().uid
+        && isBoundedStr(incoming().email, 160)
+        && isBoundedStr(incoming().displayName, 160)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'phone', 'updatedAt', 'serverUpdatedAt']);
+      allow delete: if false;
+    }
+
+    // --- User Membership Directory (strictly scoped to own UID) ---
+    match /memberships/{membershipId} {
+      allow get: if isSignedIn() && isValidId(membershipId) && (
+        existing().uid == request.auth.uid || isBusinessOwner(existing().businessId)
+      );
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isEmailVerified()
+        && isValidId(membershipId)
+        && incoming().businessId is string && isValidId(incoming().businessId)
+        && incoming().uid is string && isValidId(incoming().uid)
+        && incoming().email is string && incoming().email.size() <= 160
+        && incoming().role in ['owner', 'staff', 'rider']
+        && incoming().status == 'active'
+        && (
+          // Self-bootstrap allowed ONLY when creating a new business owned by caller in the same batch
+          (incoming().role == 'owner'
+            && incoming().uid == request.auth.uid
+            && getAfter(/databases/$(database)/documents/businesses/$(incoming().businessId)).data.ownerUid == request.auth.uid)
+          ||
+          // Staff/rider creation REQUIRES a pending invitation being atomically accepted by caller
+          (incoming().role in ['staff', 'rider']
+            && incoming().uid == request.auth.uid
+            && request.auth.token.email.lower() == incoming().email.lower()
+            && hasValidAcceptedInvitation(incoming().businessId, incoming().role, incoming().invitationId, incoming().email))
+        );
+      allow update: if isEmailVerified()
+        && isValidId(membershipId)
+        && incoming().businessId == existing().businessId
+        && incoming().uid == existing().uid
+        && (
+          isBusinessOwner(existing().businessId)
+          || (existing().uid == request.auth.uid
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().permissions == existing().permissions
+            && incoming().diff(existing()).affectedKeys().hasOnly(['onboardingCompleted', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    function isValidTokenHash(h) {
+      return h is string && h.matches('^[a-f0-9]{64}$');
+    }
+
+    // --- Non-PII Invitation Preview Index (keyed strictly by SHA-256 token hash; NO list, NO raw email/phone) ---
+    match /invitationPreviews/{tokenHash} {
+      allow get: if isValidTokenHash(tokenHash);
+      allow list: if false;
+      allow create: if isEmailVerified()
+        && isValidTokenHash(tokenHash)
+        && incoming().tokenHash == tokenHash
+        && incoming().businessId is string && isValidId(incoming().businessId)
+        && incoming().invitationId is string && isValidId(incoming().invitationId)
+        && isBusinessOwner(incoming().businessId)
+        && incoming().status == 'pending'
+        && isBoundedStr(incoming().businessName, 160)
+        && isBoundedStr(incoming().invitedByName, 160)
+        && isBoundedStr(incoming().roleLabel, 40)
+        && isBoundedStr(incoming().maskedEmail, 160)
+        && !('inviteeEmail' in incoming())
+        && !('inviteePhone' in incoming())
+        && !('rawToken' in incoming())
+        && !('rawCode' in incoming())
+        && (!('entryType' in incoming()) || incoming().entryType in ['token', 'code'])
+        && incoming().expiresAt is number
+        && incoming().expiresAt > request.time.toMillis();
+      allow update: if isEmailVerified()
+        && isValidTokenHash(tokenHash)
+        && (
+          (isBusinessOwner(existing().businessId)
+            && incoming().businessId == existing().businessId
+            && incoming().tokenHash == existing().tokenHash
+            && !('inviteeEmail' in incoming())
+            && !('inviteePhone' in incoming())
+            && !('rawToken' in incoming())
+            && !('rawCode' in incoming())
+            && (!('entryType' in incoming()) || incoming().entryType in ['token', 'code']))
+          || (
+            existing().status == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && incoming().status in ['accepted', 'rejected', 'expired']
+            && exists(invitationPath(existing().invitationId))
+            && get(invitationPath(existing().invitationId)).data.inviteeEmail.lower() == request.auth.token.email.lower()
+            && getAfter(invitationPath(existing().invitationId)).data.status == incoming().status
+          )
+        );
+      allow delete: if false;
+    }
+
+    // --- Cross-Business Invitations ---
+    match /invitations/{invitationId} {
+      allow get: if isEmailVerified() && isValidId(invitationId) && (
+        existing().inviteeEmail.lower() == request.auth.token.email.lower()
+        || isBusinessOwner(existing().businessId)
+      );
+      allow list: if isEmailVerified() && (
+        resource.data.inviteeEmail == request.auth.token.email.lower()
+      );
+      allow create: if isEmailVerified()
+        && isValidId(invitationId)
+        && incoming().businessId is string && isValidId(incoming().businessId)
+        && isBoundedStr(incoming().inviteeEmail, 160)
+        && incoming().role in ['staff', 'rider']
+        && incoming().status == 'pending'
+        && incoming().expiresAt is number
+        && incoming().expiresAt > request.time.toMillis()
+        && !('rawToken' in incoming())
+        && !('rawCode' in incoming())
+        && (!('codeHash' in incoming()) || isValidTokenHash(incoming().codeHash))
+        && isBusinessOwner(incoming().businessId);
+      allow update: if isEmailVerified()
+        && isValidId(invitationId)
+        && incoming().businessId == existing().businessId
+        && incoming().role == existing().role
+        && incoming().inviteeEmail == existing().inviteeEmail
+        && incoming().permissions == existing().permissions
+        && !('rawToken' in incoming())
+        && !('rawCode' in incoming())
+        && (!('codeHash' in incoming()) || isValidTokenHash(incoming().codeHash))
+        && (
+          isBusinessOwner(existing().businessId)
+          || (
+            existing().status == 'pending'
+            && existing().inviteeEmail.lower() == request.auth.token.email.lower()
+            && incoming().status in ['accepted', 'rejected', 'expired']
+            && incoming().tokenHash == existing().tokenHash
+            && incoming().get('codeHash', null) == existing().get('codeHash', null)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'respondedAt', 'acceptedByUid'])
+            && (
+              incoming().status != 'accepted'
+              || (incoming().acceptedByUid == request.auth.uid && existing().expiresAt > request.time.toMillis())
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // --- Business Root & Strictly Isolated Subcollections ---
+    match /businesses/{businessId} {
+      allow get: if isValidId(businessId) && (hasActiveMembership(businessId) || existing().ownerUid == request.auth.uid);
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isEmailVerified()
+        && isValidId(businessId)
+        && incoming().id == businessId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().name is string && incoming().name.size() > 0 && incoming().name.size() <= 160
+        && incoming().dispatchExpirySeconds is number && incoming().dispatchExpirySeconds >= 30 && incoming().dispatchExpirySeconds <= 300;
+      allow update: if isEmailVerified()
+        && isValidId(businessId)
+        && isBusinessOwner(businessId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().id == existing().id
+        && incoming().dispatchExpirySeconds is number && incoming().dispatchExpirySeconds >= 30 && incoming().dispatchExpirySeconds <= 300;
+      allow delete: if false;
+
+      // Authoritative member records for RBAC
+      match /members/{memberUid} {
+        allow get: if isValidId(memberUid) && (request.auth.uid == memberUid || hasActiveMembership(businessId));
+        allow list: if isBusinessStaffOrOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(memberUid)
+          && incoming().businessId == businessId
+          && incoming().uid == memberUid
+          && incoming().email is string && incoming().email.size() <= 160
+          && incoming().role in ['owner', 'staff', 'rider']
+          && incoming().status == 'active'
+          && (
+            (incoming().role == 'owner'
+              && request.auth.uid == memberUid
+              && getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid)
+            || (incoming().role in ['staff', 'rider']
+              && request.auth.uid == memberUid
+              && request.auth.token.email.lower() == incoming().email.lower()
+              && hasValidAcceptedInvitation(businessId, incoming().role, incoming().invitationId, incoming().email))
+          );
+        allow update: if isEmailVerified()
+          && isValidId(memberUid)
+          && incoming().businessId == existing().businessId
+          && incoming().uid == existing().uid
+          && (
+            isBusinessOwner(businessId)
+            || (request.auth.uid == memberUid
+              && incoming().role == existing().role
+              && incoming().status == existing().status
+              && incoming().permissions == existing().permissions
+              && incoming().diff(existing()).affectedKeys().hasOnly(['onboardingCompleted', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Business invitations mirror
+      match /invitations/{invitationId} {
+        allow get: if isEmailVerified() && isValidId(invitationId) && (
+          isBusinessOwner(businessId)
+          || existing().inviteeEmail.lower() == request.auth.token.email.lower()
+        );
+        allow list: if isBusinessOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(invitationId)
+          && isBusinessOwner(businessId)
+          && incoming().businessId == businessId
+          && isBoundedStr(incoming().inviteeEmail, 160)
+          && incoming().role in ['staff', 'rider']
+          && incoming().status == 'pending'
+          && !('rawToken' in incoming())
+          && !('rawCode' in incoming())
+          && (!('codeHash' in incoming()) || isValidTokenHash(incoming().codeHash));
+        allow update: if isEmailVerified()
+          && isValidId(invitationId)
+          && incoming().businessId == existing().businessId
+          && incoming().role == existing().role
+          && incoming().inviteeEmail == existing().inviteeEmail
+          && incoming().permissions == existing().permissions
+          && !('rawToken' in incoming())
+          && !('rawCode' in incoming())
+          && (!('codeHash' in incoming()) || isValidTokenHash(incoming().codeHash))
+          && (
+            isBusinessOwner(businessId)
+            || (
+              existing().status == 'pending'
+              && existing().inviteeEmail.lower() == request.auth.token.email.lower()
+              && incoming().status in ['accepted', 'rejected', 'expired']
+              && incoming().tokenHash == existing().tokenHash
+              && incoming().get('codeHash', null) == existing().get('codeHash', null)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'respondedAt', 'acceptedByUid'])
+              && (
+                incoming().status != 'accepted'
+                || (incoming().acceptedByUid == request.auth.uid && existing().expiresAt > request.time.toMillis())
+              )
+            )
+          );
+        allow delete: if false;
+      }
+
+      // Append-only Team Invitation Audit Log (owner-readable, never stores plaintext tokens)
+      match /invitationAuditLogs/{eventId} {
+        allow get, list: if isBusinessOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(eventId)
+          && incoming().businessId == businessId
+          && incoming().invitationId is string && isValidId(incoming().invitationId)
+          && incoming().actorUid == request.auth.uid
+          && incoming().action in ['created', 'renewed', 'accepted', 'declined', 'revoked', 'expired']
+          && !('rawToken' in incoming())
+          && !('tokenHash' in incoming())
+          && !('rawCode' in incoming())
+          && !('codeHash' in incoming())
+          && (!('detail' in incoming()) || isBoundedStr(incoming().detail, 400))
+          && (
+            (isBusinessOwner(businessId) && incoming().action in ['created', 'renewed', 'revoked', 'expired'])
+            || (
+              incoming().action in ['accepted', 'declined', 'expired']
+              && exists(invitationPath(incoming().invitationId))
+              && get(invitationPath(incoming().invitationId)).data.businessId == businessId
+              && get(invitationPath(incoming().invitationId)).data.inviteeEmail.lower() == request.auth.token.email.lower()
+            )
+          );
+        allow update, delete: if false;
+      }
+
+      // Business Profile & Depot Location
+      match /settings/{settingId} {
+        allow get: if isValidId(settingId) && hasActiveMembership(businessId);
+        allow list: if false;
+        allow create: if isEmailVerified()
+          && isValidId(settingId)
+          && incoming().businessId == businessId
+          && (
+            (settingId == 'profile'
+              && (
+                isBusinessOwner(businessId)
+                || staffHasPermission(businessId, 'canEditBusinessProfile')
+                || getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid
+              )
+              && isBoundedStr(incoming().businessName, 160)
+              && (!('logoDataUrl' in incoming()) || incoming().logoDataUrl == null || isBoundedStr(incoming().logoDataUrl, 90000)))
+            || (settingId == 'depot'
+              && isBusinessOwner(businessId)
+              && incoming().latitude is number && incoming().latitude >= -90 && incoming().latitude <= 90
+              && incoming().longitude is number && incoming().longitude >= -180 && incoming().longitude <= 180)
+          );
+        allow update: if isEmailVerified()
+          && isValidId(settingId)
+          && incoming().businessId == businessId
+          && (
+            (settingId == 'profile'
+              && (isBusinessOwner(businessId) || staffHasPermission(businessId, 'canEditBusinessProfile'))
+              && isBoundedStr(incoming().businessName, 160)
+              && (!('logoDataUrl' in incoming()) || incoming().logoDataUrl == null || isBoundedStr(incoming().logoDataUrl, 90000)))
+            || (settingId == 'depot'
+              && isBusinessOwner(businessId)
+              && incoming().latitude is number && incoming().latitude >= -90 && incoming().latitude <= 90
+              && incoming().longitude is number && incoming().longitude >= -180 && incoming().longitude <= 180)
+          );
+        allow delete: if false;
+      }
+
+      // Customers (Staff/Owner only with granular permissions — Riders cannot edit permanent customer records)
+      match /customers/{customerId} {
+        allow get: if isValidId(customerId) && isBusinessStaffOrOwner(businessId);
+        allow list: if isBusinessStaffOrOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(customerId)
+          && (staffHasPermission(businessId, 'canManageCustomers') || staffHasPermission(businessId, 'canImportCsv'))
+          && incoming().businessId == businessId
+          && isBoundedStr(incoming().name, 160)
+          && (!('phone' in incoming()) || isBoundedStr(incoming().phone, 40))
+          && (!('notes' in incoming()) || isBoundedStr(incoming().notes, 1000))
+          && isNonNegNumber(incoming().outstandingBalanceMinor);
+        allow update: if isEmailVerified()
+          && isValidId(customerId)
+          && incoming().businessId == existing().businessId
+          && isBoundedStr(incoming().name, 160)
+          && (!('phone' in incoming()) || isBoundedStr(incoming().phone, 40))
+          && (!('notes' in incoming()) || isBoundedStr(incoming().notes, 1000))
+          && isNonNegNumber(incoming().outstandingBalanceMinor)
+          && (
+            staffHasPermission(businessId, 'canManageCustomers')
+            || ((staffHasPermission(businessId, 'canManageSales') || staffHasPermission(businessId, 'canUsePos'))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['outstandingBalanceMinor', 'updatedAt', 'version', 'serverSyncedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Customer Location Photos (Dedicated subcollection keeping customer docs compact; RBAC-protected)
+      match /locationPhotos/{photoId} {
+        allow get: if isValidId(photoId) && isBusinessStaffOrOwner(businessId);
+        allow list: if isBusinessStaffOrOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(photoId)
+          && staffHasPermission(businessId, 'canManageCustomers')
+          && incoming().businessId == businessId
+          && incoming().id == photoId
+          && isValidId(incoming().customerId)
+          && incoming().mimeType == 'image/jpeg'
+          && isBoundedStr(incoming().dataUrl, 360000)
+          && incoming().dataUrl.size() > 32
+          && incoming().dataUrl[0:23] == 'data:image/jpeg;base64,'
+          && isBoundedStr(incoming().thumbnailDataUrl, 40000)
+          && incoming().thumbnailDataUrl.size() > 32
+          && incoming().thumbnailDataUrl[0:23] == 'data:image/jpeg;base64,'
+          && isNonNegNumber(incoming().compressedBytes)
+          && incoming().compressedBytes <= 260000;
+        allow update: if isEmailVerified()
+          && isValidId(photoId)
+          && staffHasPermission(businessId, 'canManageCustomers')
+          && incoming().businessId == existing().businessId
+          && incoming().customerId == existing().customerId
+          && incoming().id == photoId
+          && incoming().mimeType == 'image/jpeg'
+          && isBoundedStr(incoming().dataUrl, 360000)
+          && incoming().dataUrl.size() > 32
+          && incoming().dataUrl[0:23] == 'data:image/jpeg;base64,'
+          && isBoundedStr(incoming().thumbnailDataUrl, 40000)
+          && incoming().thumbnailDataUrl.size() > 32
+          && incoming().thumbnailDataUrl[0:23] == 'data:image/jpeg;base64,'
+          && isNonNegNumber(incoming().compressedBytes)
+          && incoming().compressedBytes <= 260000;
+        allow delete: if isEmailVerified()
+          && isValidId(photoId)
+          && staffHasPermission(businessId, 'canManageCustomers');
+      }
+
+      // Customer Location History (Append-only)
+      match /locationHistory/{entryId} {
+        allow get, list: if isBusinessStaffOrOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(entryId)
+          && staffHasPermission(businessId, 'canManageCustomers')
+          && incoming().businessId == businessId
+          && incoming().newLat is number && incoming().newLat >= -90 && incoming().newLat <= 90
+          && incoming().newLng is number && incoming().newLng >= -180 && incoming().newLng <= 180;
+        allow update, delete: if false;
+      }
+
+      // Products, Sales & Orders (Staff/Owner with granular permissions — hidden from Riders)
+      match /products/{productId} {
+        allow get, list: if isBusinessStaffOrOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(productId)
+          && (staffHasPermission(businessId, 'canManageProducts') || staffHasPermission(businessId, 'canImportCsv'))
+          && incoming().businessId == businessId
+          && isBoundedStr(incoming().name, 160)
+          && isNonNegNumber(incoming().sellingPriceMinor)
+          && (!('description' in incoming()) || isBoundedStr(incoming().description, 1000));
+        allow update: if isEmailVerified()
+          && isValidId(productId)
+          && incoming().businessId == existing().businessId
+          && isBoundedStr(incoming().name, 160)
+          && isNonNegNumber(incoming().sellingPriceMinor)
+          && (!('description' in incoming()) || isBoundedStr(incoming().description, 1000))
+          && (
+            staffHasPermission(businessId, 'canManageProducts')
+            || staffHasPermission(businessId, 'canImportCsv')
+            || ((staffHasPermission(businessId, 'canManageInventory') || staffHasPermission(businessId, 'canUsePos'))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['stockQuantity', 'costPriceMinor', 'updatedAt', 'updatedBy', 'version', 'serverSyncedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Append-only Inventory Movement Ledger
+      match /inventoryMovements/{movementId} {
+        allow get, list: if isBusinessOwner(businessId)
+          || staffHasPermission(businessId, 'canManageInventory')
+          || staffHasPermission(businessId, 'canManageProducts')
+          || staffHasPermission(businessId, 'canViewFinancialReports');
+        allow create: if isEmailVerified()
+          && isValidId(movementId)
+          && (
+            isBusinessOwner(businessId)
+            || staffHasPermission(businessId, 'canManageInventory')
+            || staffHasPermission(businessId, 'canUsePos')
+          )
+          && incoming().businessId == businessId
+          && isValidId(incoming().productId)
+          && incoming().type in ['opening_stock', 'purchase', 'sale', 'customer_return', 'damaged', 'adjustment']
+          && incoming().quantityDelta is number && incoming().quantityDelta != 0
+          && incoming().actorUid == request.auth.uid
+          && isBoundedStr(incoming().reason, 300);
+        allow update, delete: if false;
+      }
+
+      match /sales/{saleId} {
+        allow get, list: if isBusinessStaffOrOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(saleId)
+          && (
+            staffHasPermission(businessId, 'canManageSales')
+            || staffHasPermission(businessId, 'canUsePos')
+            || staffHasPermission(businessId, 'canImportCsv')
+          )
+          && incoming().businessId == businessId
+          && incoming().items is list && incoming().items.size() <= 100
+          && isNonNegNumber(incoming().subtotalMinor)
+          && isNonNegNumber(incoming().discountMinor)
+          && isNonNegNumber(incoming().totalMinor)
+          && isNonNegNumber(incoming().amountPaidMinor)
+          && incoming().paymentStatus in ['paid', 'partial', 'unpaid'];
+        allow update: if isEmailVerified()
+          && isValidId(saleId)
+          && (staffHasPermission(businessId, 'canManageSales') || staffHasPermission(businessId, 'canUsePos'))
+          && incoming().businessId == existing().businessId
+          && incoming().items is list && incoming().items.size() <= 100
+          && isNonNegNumber(incoming().subtotalMinor)
+          && isNonNegNumber(incoming().discountMinor)
+          && isNonNegNumber(incoming().totalMinor)
+          && isNonNegNumber(incoming().amountPaidMinor)
+          && incoming().paymentStatus in ['paid', 'partial', 'unpaid'];
+        allow delete: if false;
+      }
+
+      // Business Expenses (strictly gated by Owner / canManageExpenses / canViewFinancialReports)
+      match /expenses/{expenseId} {
+        allow get, list: if isBusinessOwner(businessId)
+          || staffHasPermission(businessId, 'canManageExpenses')
+          || staffHasPermission(businessId, 'canViewFinancialReports');
+        allow create, update: if isEmailVerified()
+          && isValidId(expenseId)
+          && (isBusinessOwner(businessId) || staffHasPermission(businessId, 'canManageExpenses'))
+          && incoming().businessId == businessId
+          && isBoundedStr(incoming().name, 160)
+          && isBoundedStr(incoming().category, 60)
+          && isNonNegNumber(incoming().amountMinor)
+          && incoming().expenseDate is number
+          && (!('description' in incoming()) || isBoundedStr(incoming().description, 1000))
+          && (!('receiptDataUrl' in incoming()) || incoming().receiptDataUrl == null || isBoundedStr(incoming().receiptDataUrl, 280000));
+        allow delete: if false;
+      }
+
+      // Append-only CSV Import Audit History
+      match /csvImports/{importId} {
+        allow get, list: if isBusinessOwner(businessId)
+          || staffHasPermission(businessId, 'canImportCsv')
+          || staffHasPermission(businessId, 'canViewFinancialReports');
+        allow create: if isEmailVerified()
+          && isValidId(importId)
+          && (isBusinessOwner(businessId) || staffHasPermission(businessId, 'canImportCsv'))
+          && incoming().businessId == businessId
+          && incoming().entityType in ['products', 'customers', 'historical_sales']
+          && incoming().status in ['completed', 'partial', 'failed']
+          && incoming().importedByUid == request.auth.uid
+          && isNonNegNumber(incoming().totalRows)
+          && isNonNegNumber(incoming().importedCount)
+          && isNonNegNumber(incoming().skippedCount)
+          && isNonNegNumber(incoming().errorCount)
+          && isBoundedStr(incoming().fileName, 160);
+        allow update, delete: if false;
+      }
+
+      match /orders/{orderId} {
+        allow get, list: if isBusinessStaffOrOwner(businessId);
+        allow create, update: if isEmailVerified()
+          && isValidId(orderId)
+          && staffHasPermission(businessId, 'canManageOrders')
+          && incoming().businessId == businessId
+          && incoming().items is list && incoming().items.size() <= 100
+          && isNonNegNumber(incoming().totalMinor)
+          && incoming().status in ['draft', 'confirmed', 'in_delivery', 'fulfilled', 'cancelled'];
+        allow delete: if false;
+      }
+
+      // Deliveries (Riders can only read/update deliveries assigned to them, strictly bounded fields)
+      match /deliveries/{deliveryId} {
+        allow get: if isValidId(deliveryId) && (
+          isBusinessStaffOrOwner(businessId)
+          || (isBusinessRider(businessId) && existing().assignedToUid == request.auth.uid)
+        );
+        allow list: if isBusinessStaffOrOwner(businessId) || (
+          isBusinessRider(businessId) && resource.data.assignedToUid == request.auth.uid
+        );
+        allow create: if isEmailVerified()
+          && isValidId(deliveryId)
+          && (staffHasPermission(businessId, 'canManageDeliveries') || staffHasPermission(businessId, 'canManageOrders'))
+          && incoming().businessId == businessId
+          && isBoundedStr(incoming().customerName, 160)
+          && isNonNegNumber(incoming().amountToCollectMinor)
+          && incoming().status in ['unassigned', 'assigned', 'pending_acceptance', 'accepted', 'in_progress', 'completed', 'cancelled', 'expired', 'reassigned'];
+        allow update: if isEmailVerified()
+          && isValidId(deliveryId)
+          && incoming().businessId == existing().businessId
+          && isNonNegNumber(incoming().amountToCollectMinor)
+          && (
+            (staffHasPermission(businessId, 'canManageDeliveries') || staffHasPermission(businessId, 'canDispatchRiders'))
+            || (
+              isBusinessRider(businessId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'assignedToUid', 'assignedToName', 'assignedToRole',
+                'acceptedAt', 'startedAt', 'completedAt', 'completionNotes',
+                'recipientConfirmationName', 'updatedAt', 'version', 'serverSyncedAt'
+              ])
+              && (
+                (existing().assignedToUid == request.auth.uid
+                  && incoming().assignedToUid == existing().assignedToUid
+                  && incoming().status in ['accepted', 'in_progress', 'completed'])
+                || (existing().status == 'pending_acceptance'
+                  && incoming().assignedToUid == request.auth.uid
+                  && incoming().assignedToRole == 'rider'
+                  && incoming().status == 'accepted'
+                  && existing().activeDispatchId is string
+                  && getAfter(/databases/$(database)/documents/businesses/$(businessId)/dispatches/$(existing().activeDispatchId)).data.winnerUid == request.auth.uid)
+              )
+            )
+          );
+        allow delete: if false;
+      }
+
+      // Rider Availability & Presence Heartbeat
+      match /riderAvailability/{riderUid} {
+        allow get, list: if hasActiveMembership(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(riderUid)
+          && incoming().businessId == businessId
+          && incoming().state in ['available', 'busy', 'unavailable', 'offline']
+          && (
+            isBusinessOwner(businessId)
+            || staffHasPermission(businessId, 'canDispatchRiders')
+            || (request.auth.uid == riderUid
+              && incoming().activeDeliveryId == null
+              && getAfter(memberPath(businessId, request.auth.uid)).data.status == 'active')
+          );
+        allow update: if isEmailVerified()
+          && isValidId(riderUid)
+          && incoming().businessId == existing().businessId
+          && incoming().state in ['available', 'busy', 'unavailable', 'offline']
+          && (
+            isBusinessOwner(businessId)
+            || staffHasPermission(businessId, 'canDispatchRiders')
+            || (request.auth.uid == riderUid
+              && canRiderKeepOrTransitionActiveDelivery(businessId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'uid', 'businessId', 'displayName', 'email', 'phone',
+                'state', 'activeDeliveryId', 'lastHeartbeatAt', 'updatedAt'
+              ]))
+          );
+        allow delete: if false;
+      }
+
+      // Simultaneous Broadcast Dispatches (Atomic acceptance by eligible recipient only)
+      match /dispatches/{dispatchId} {
+        allow get: if isValidId(dispatchId) && (
+          isBusinessStaffOrOwner(businessId)
+          || (isBusinessRider(businessId) && request.auth.uid in existing().recipientUids)
+        );
+        allow list: if isBusinessStaffOrOwner(businessId) || (
+          isBusinessRider(businessId) && request.auth.uid in resource.data.recipientUids
+        );
+        allow create: if isEmailVerified()
+          && isValidId(dispatchId)
+          && staffHasPermission(businessId, 'canDispatchRiders')
+          && incoming().businessId == businessId
+          && incoming().status == 'open'
+          && incoming().recipientUids is list && incoming().recipientUids.size() > 0 && incoming().recipientUids.size() <= 100
+          && incoming().expirySeconds is number && incoming().expirySeconds >= 30 && incoming().expirySeconds <= 300
+          && incoming().expiresAt is number && incoming().expiresAt > request.time.toMillis();
+        allow update: if isEmailVerified()
+          && isValidId(dispatchId)
+          && incoming().businessId == existing().businessId
+          && (
+            staffHasPermission(businessId, 'canDispatchRiders')
+            || (
+              isBusinessRider(businessId)
+              && request.auth.uid in existing().recipientUids
+              && existing().status == 'open'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'winnerUid', 'winnerName', 'acceptedAt', 'declinedUids'])
+              && (
+                (incoming().status == 'accepted'
+                  && incoming().winnerUid == request.auth.uid
+                  && request.time.toMillis() <= existing().expiresAt
+                  && !(request.auth.uid in existing().declinedUids))
+                || (incoming().status in ['open', 'all_declined']
+                  && incoming().winnerUid == existing().winnerUid
+                  && incoming().acceptedAt == existing().acceptedAt
+                  && incoming().declinedUids is list
+                  && request.auth.uid in incoming().declinedUids
+                  && incoming().declinedUids.hasAll(existing().declinedUids)
+                  && incoming().declinedUids.size() == existing().declinedUids.size() + 1)
+                || (incoming().status == 'expired'
+                  && request.time.toMillis() >= existing().expiresAt
+                  && incoming().winnerUid == existing().winnerUid)
+              )
+            )
+          );
+        allow delete: if false;
+      }
+
+      // Assignment History & Audit Events (Append-only)
+      match /assignmentHistory/{eventId} {
+        allow get, list: if hasActiveMembership(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(eventId)
+          && hasActiveMembership(businessId)
+          && incoming().businessId == businessId
+          && incoming().actorUid == request.auth.uid
+          && (!('reason' in incoming()) || isBoundedStr(incoming().reason, 300));
+        allow update, delete: if false;
+      }
+
+      match /auditEvents/{eventId} {
+        allow get, list: if isBusinessOwner(businessId);
+        allow create: if isEmailVerified()
+          && isValidId(eventId)
+          && hasActiveMembership(businessId)
+          && incoming().businessId == businessId
+          && incoming().actorUid == request.auth.uid
+          && (!('detail' in incoming()) || isBoundedStr(incoming().detail, 500));
+        allow update, delete: if false;
+      }
+
+      // Operational Notifications
+      match /notifications/{notifId} {
+        allow get, list: if hasActiveMembership(businessId) && (
+          (isBusinessOwner(businessId) && resource.data.targetUid == 'owners')
+          || resource.data.targetUid == request.auth.uid
+        );
+        allow create: if isEmailVerified()
+          && isValidId(notifId)
+          && hasActiveMembership(businessId)
+          && incoming().businessId == businessId
+          && incoming().read == false
+          && isBoundedStr(incoming().title, 160)
+          && isBoundedStr(incoming().body, 500)
+          && (
+            incoming().targetUid == 'owners'
+            || (incoming().targetUid is string && isValidId(incoming().targetUid) && exists(memberPath(businessId, incoming().targetUid)))
+          );
+        allow update: if isEmailVerified() && isValidId(notifId) && hasActiveMembership(businessId) && (
+          (isBusinessOwner(businessId) && existing().targetUid == 'owners')
+          || existing().targetUid == request.auth.uid
+        ) && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+        allow delete: if false;
+      }
+    }
+
+    // --- Support / Problem Reports (Restricted: creator can get own report; NO public list) ---
+    match /supportReports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && existing().userUid == request.auth.uid;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(reportId)
+        && incoming().userUid == request.auth.uid
+        && incoming().errorCode is string && incoming().errorCode.matches('^DP-ERR-[0-9]{4}-[0-9]{6}$')
+        && incoming().category in ['bug', 'sync', 'pos', 'delivery', 'account', 'other']
+        && isBoundedStr(incoming().description, 1000);
+      allow update, delete: if false;
+    }
+  }
+}

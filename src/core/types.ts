@@ -1,0 +1,987 @@
+/**
+ * DeliverPin Core Domain Types
+ * Shared across Business and Rider modules so either module can be extracted later.
+ */
+
+export type AppBootState =
+  | 'initializing'
+  | 'unauthenticated'
+  | 'authenticated'
+  | 'membership_verification'
+  | 'business_onboarding'
+  | 'rider_onboarding'
+  | 'error';
+
+export type MemberRole = 'owner' | 'staff' | 'rider';
+
+export type MemberStatus = 'active' | 'deactivated';
+
+export interface StaffPermissions {
+  canManageCustomers: boolean;
+  canManageProducts: boolean;
+  canManageSales: boolean;
+  canManageOrders: boolean;
+  canManageDeliveries: boolean;
+  canDispatchRiders: boolean;
+  canEditBusinessProfile: boolean;
+  canViewReports: boolean;
+  canUsePos: boolean;
+  canManageInventory: boolean;
+  canManageExpenses: boolean;
+  canImportCsv: boolean;
+  canViewFinancialReports: boolean;
+}
+
+export const OWNER_PERMISSIONS: StaffPermissions = {
+  canManageCustomers: true,
+  canManageProducts: true,
+  canManageSales: true,
+  canManageOrders: true,
+  canManageDeliveries: true,
+  canDispatchRiders: true,
+  canEditBusinessProfile: true,
+  canViewReports: true,
+  canUsePos: true,
+  canManageInventory: true,
+  canManageExpenses: true,
+  canImportCsv: true,
+  canViewFinancialReports: true,
+};
+
+export const DEFAULT_STAFF_PERMISSIONS: StaffPermissions = {
+  canManageCustomers: true,
+  canManageProducts: false,
+  canManageSales: true,
+  canManageOrders: true,
+  canManageDeliveries: true,
+  canDispatchRiders: false,
+  canEditBusinessProfile: false,
+  canViewReports: false,
+  canUsePos: false,
+  canManageInventory: false,
+  canManageExpenses: false,
+  canImportCsv: false,
+  canViewFinancialReports: false,
+};
+
+export const RIDER_PERMISSIONS: StaffPermissions = {
+  canManageCustomers: false,
+  canManageProducts: false,
+  canManageSales: false,
+  canManageOrders: false,
+  canManageDeliveries: false,
+  canDispatchRiders: false,
+  canEditBusinessProfile: false,
+  canViewReports: false,
+  canUsePos: false,
+  canManageInventory: false,
+  canManageExpenses: false,
+  canImportCsv: false,
+  canViewFinancialReports: false,
+};
+
+/**
+ * Normalizes permission objects safely.
+ * Missing flags on existing Staff/Rider records ALWAYS default to false (never elevated).
+ */
+export function normalizeStaffPermissions(
+  raw?: Partial<StaffPermissions> | null,
+  role?: MemberRole
+): StaffPermissions {
+  if (role === 'owner') return { ...OWNER_PERMISSIONS };
+  if (role === 'rider') return { ...RIDER_PERMISSIONS };
+  return {
+    canManageCustomers: raw?.canManageCustomers === true,
+    canManageProducts: raw?.canManageProducts === true,
+    canManageSales: raw?.canManageSales === true,
+    canManageOrders: raw?.canManageOrders === true,
+    canManageDeliveries: raw?.canManageDeliveries === true,
+    canDispatchRiders: raw?.canDispatchRiders === true,
+    canEditBusinessProfile: raw?.canEditBusinessProfile === true,
+    canViewReports: raw?.canViewReports === true,
+    canUsePos: raw?.canUsePos === true,
+    canManageInventory: raw?.canManageInventory === true,
+    canManageExpenses: raw?.canManageExpenses === true,
+    canImportCsv: raw?.canImportCsv === true,
+    canViewFinancialReports: raw?.canViewFinancialReports === true,
+  };
+}
+
+export interface UserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  phone?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Business {
+  id: string;
+  name: string;
+  category: string;
+  ownerUid: string;
+  currency: string; // Initial: 'KES'
+  country: string;
+  county: string;
+  town: string;
+  neighbourhood: string;
+  physicalAddress: string;
+  description?: string;
+  dispatchExpirySeconds: number; // Default 60, range 30-300
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BusinessProfile {
+  businessId: string;
+  businessName: string;
+  logoDataUrl?: string; // Compressed <= 150KB or omitted for Firestore 1MB safety
+  description: string;
+  tagline: string;
+  mission: string;
+  vision: string;
+  motto: string;
+  primaryPhone: string;
+  alternativePhone: string;
+  whatsapp: string;
+  email: string;
+  website: string;
+  country: string;
+  county: string;
+  town: string;
+  neighbourhood: string;
+  physicalAddress: string;
+  landmark: string;
+  latitude: number | null;
+  longitude: number | null;
+  socialLinks: {
+    instagram?: string;
+    facebook?: string;
+    x?: string;
+    tiktok?: string;
+  };
+  communicationSettings?: BusinessCommunicationSettings;
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export interface BusinessCommunicationSettings {
+  businessPhone?: string;
+  whatsappNumber?: string;
+  whatsappVerified?: boolean;
+  businessEmail?: string;
+  preferredChannel: 'whatsapp' | 'sms' | 'email';
+  whatsappMode: 'app_share' | 'cloud_api';
+  cloudApiPhoneNumberId?: string;
+  requireConsentConfirmation?: boolean;
+  updatedAt?: number;
+}
+
+export interface DepotLocation {
+  businessId: string;
+  latitude: number;
+  longitude: number;
+  accuracyMeters: number | null;
+  label: string;
+  address: string;
+  source: 'gps' | 'manual' | 'search';
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export interface BusinessMembership {
+  id: string; // `${businessId}_${uid}`
+  businessId: string;
+  businessName: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  phone?: string;
+  role: MemberRole;
+  hasRiderAccess?: boolean; // Allows a Staff member to also accept/be assigned deliveries
+  status: MemberStatus;
+  permissions: StaffPermissions;
+  operationalArea?: string;
+  invitationId?: string;
+  onboardingCompleted: boolean;
+  joinedAt: number;
+  updatedAt: number;
+  removedAt?: number | null;
+}
+
+export type InvitationStatus = 'pending' | 'accepted' | 'rejected' | 'expired' | 'revoked';
+
+export type InvitationEmailStatus =
+  | 'not_configured'
+  | 'queued'
+  | 'requested'
+  | 'accepted_by_provider'
+  | 'sent'
+  | 'failed';
+
+export interface BusinessInvitation {
+  id: string;
+  businessId: string;
+  businessName: string;
+  invitedByUid: string;
+  invitedByName: string;
+  inviteeName?: string;
+  inviteeEmail: string;
+  inviteePhone?: string;
+  message?: string;
+  role: 'staff' | 'rider';
+  hasRiderAccess?: boolean; // True when inviting as "Staff and Rider"
+  permissions: StaffPermissions;
+  operationalArea?: string;
+  tokenHash?: string; // SHA-256 hex digest of unguessable random invite token
+  codeHash?: string; // SHA-256 hex digest of normalized short invite code (DPIN-XXXX-XXXX)
+  deliveryMethod?: 'invite_code' | 'native_email_link' | 'legacy_server_email';
+  maskedEmail?: string;
+  emailStatus?: InvitationEmailStatus;
+  emailProvider?: string;
+  emailProviderMessageId?: string | null;
+  emailError?: string | null;
+  lastSentAt?: number | null;
+  sendCount?: number;
+  status: InvitationStatus;
+  createdAt: number;
+  expiresAt: number;
+  respondedAt?: number;
+  acceptedByUid?: string;
+}
+
+/**
+ * Minimal non-PII invitation preview keyed strictly by SHA-256 tokenHash.
+ * Never contains raw recipient email, phone number, or full permission grants.
+ */
+export interface InvitationPreview {
+  tokenHash: string;
+  entryType?: 'token' | 'code';
+  invitationId: string;
+  businessId: string;
+  businessName: string;
+  businessLogoUrl?: string | null;
+  invitedByName: string;
+  roleLabel: string;
+  maskedEmail: string;
+  status: InvitationStatus;
+  createdAt: number;
+  expiresAt: number;
+  updatedAt: number;
+}
+
+export interface InvitationAuditEvent {
+  id: string;
+  businessId: string;
+  invitationId: string;
+  action: 'created' | 'renewed' | 'accepted' | 'declined' | 'revoked' | 'expired';
+  actorUid: string;
+  actorName: string;
+  roleLabel?: string;
+  detail: string;
+  timestamp: number;
+}
+
+export type CustomerCategory =
+  | 'Regular Customer'
+  | 'Wholesale'
+  | 'VIP'
+  | 'Credit'
+  | 'Shop'
+  | 'Home'
+  | 'Office'
+  | 'Other';
+
+export type PinLabel =
+  | 'Shop'
+  | 'Main entrance'
+  | 'Gate'
+  | 'Home'
+  | 'Warehouse'
+  | 'Other';
+
+export interface CustomerLocationSnapshot {
+  latitude: number;
+  longitude: number;
+  accuracyMeters: number | null;
+  address: string;
+  neighbourhood: string;
+  landmark: string;
+  locationDescription: string;
+  pinLabel: PinLabel;
+  source: 'gps' | 'manual' | 'search' | 'cached_gps';
+  capturedAt: number;
+}
+
+export interface Customer {
+  id: string;
+  businessId: string; // 'local' while unauthenticated offline/local
+  name: string;
+  businessName: string;
+  phone: string;
+  alternativePhone: string;
+  email: string;
+  category: CustomerCategory;
+  notes: string;
+  tags: string[];
+  hasPin: boolean;
+  latitude: number | null;
+  longitude: number | null;
+  accuracyMeters: number | null;
+  locationSource: 'gps' | 'manual' | 'search' | 'cached_gps' | null;
+  pinLabel: PinLabel;
+  physicalAddress: string;
+  neighbourhood: string;
+  landmark: string;
+  locationDescription: string;
+  // Separate customer location/landmark photo (NEVER overwrites avatar or business logo)
+  locationPhoto?: CustomerLocationPhoto | null;
+  outstandingBalanceMinor: number; // Integer minor units (cents)
+  createdAt: number;
+  updatedAt: number;
+  createdBy: string;
+  updatedBy: string;
+  version: number;
+  deletedAt?: number | null;
+}
+
+export interface CustomerLocationPhoto {
+  id: string;
+  customerId: string;
+  businessId: string;
+  /** Inline JPEG data URL (present for staged previews, local-only records, or legacy records). */
+  dataUrl?: string;
+  /** Small 160px JPEG thumbnail for fast list rendering & offline previews. */
+  thumbnailDataUrl: string;
+  /** Authoritative Firestore document path: businesses/{businessId}/locationPhotos/{id}. */
+  storagePath?: string;
+  /** Explicit persistence status so the UI never confuses a local preview with a saved cloud upload. */
+  uploadStatus?: 'uploaded' | 'pending_sync' | 'legacy_inline';
+  mimeType: 'image/jpeg';
+  width: number;
+  height: number;
+  originalBytes: number;
+  compressedBytes: number;
+  uploadedBy: string;
+  createdAt: number;
+  updatedAt: number;
+  version: number;
+}
+
+export interface StoredLocationPhoto {
+  id: string;
+  customerId: string;
+  businessId: string;
+  dataUrl: string;
+  thumbnailDataUrl: string;
+  mimeType: 'image/jpeg';
+  width: number;
+  height: number;
+  originalBytes: number;
+  compressedBytes: number;
+  uploadedBy: string;
+  createdAt: number;
+  updatedAt: number;
+  version: number;
+}
+
+export interface CustomerLocationHistory {
+  id: string;
+  businessId: string;
+  customerId: string;
+  previousLat: number | null;
+  previousLng: number | null;
+  newLat: number;
+  newLng: number;
+  accuracyMeters: number | null;
+  source: 'gps' | 'manual' | 'search' | 'cached_gps';
+  changedBy: string;
+  changedByName: string;
+  reason: string;
+  timestamp: number;
+}
+
+export interface Product {
+  id: string;
+  businessId: string;
+  name: string;
+  description: string;
+  sku: string;
+  barcode?: string;
+  category: string;
+  supplier?: string;
+  sellingPriceMinor: number; // Integer minor units (KES cents)
+  costPriceMinor: number | null;
+  trackInventory: boolean;
+  stockQuantity: number | null;
+  reorderThreshold?: number | null;
+  unit: string;
+  imageDataUrl?: string; // Compressed thumbnail if attached
+  isFavorite?: boolean;
+  active: boolean;
+  createdAt: number;
+  updatedAt: number;
+  updatedBy?: string;
+  version: number;
+  deletedAt?: number | null;
+}
+
+export type PaymentStatus = 'paid' | 'partial' | 'unpaid';
+export type PaymentMethod = 'cash' | 'mpesa' | 'bank_transfer' | 'credit' | 'other';
+
+export interface PaymentRecord {
+  id: string; // Idempotent payment ID to prevent duplicates on retry
+  method: PaymentMethod;
+  amountMinor: number;
+  reference?: string;
+  notes?: string;
+  recordedBy: string;
+  recordedAt: number;
+  verificationType: 'manual'; // Always explicit: manual recording != live M-Pesa API verification
+}
+
+export interface SaleLineItem {
+  id: string;
+  productId: string | null; // null for custom item
+  sku?: string;
+  name: string;
+  unit: string;
+  quantity: number;
+  unitPriceMinor: number;
+  unitCostMinorSnapshot?: number | null; // Historical unit cost snapshot at time of sale (null if unknown)
+  discountMinor?: number;
+  lineTotalMinor: number;
+}
+
+export type SaleSource = 'standard' | 'pos' | 'csv_import';
+export type LocalSyncBadge = 'saved_locally' | 'pending_sync' | 'synced' | 'sync_failed';
+
+export interface Sale {
+  id: string;
+  businessId: string;
+  saleNumber: string;
+  receiptNumber?: string;
+  customerId: string | null;
+  customerName: string;
+  items: SaleLineItem[];
+  subtotalMinor: number;
+  discountMinor: number;
+  totalMinor: number;
+  amountPaidMinor: number;
+  amountReceivedMinor?: number; // Cash/tendered amount before change due
+  changeDueMinor?: number;
+  paymentStatus: PaymentStatus;
+  paymentMethod: PaymentMethod;
+  mpesaReference?: string;
+  paymentHistory?: PaymentRecord[];
+  splitPayments?: PaymentRecord[];
+  source?: SaleSource;
+  missingCostFlag?: boolean; // True when one or more items lack a recorded purchase cost snapshot
+  notes: string;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+  version: number;
+  deletedAt?: number | null;
+}
+
+export type InventoryMovementType =
+  | 'opening_stock'
+  | 'purchase'
+  | 'sale'
+  | 'customer_return'
+  | 'damaged'
+  | 'adjustment';
+
+export interface InventoryMovement {
+  id: string; // Unique movement ID for idempotency & duplicate prevention
+  businessId: string;
+  productId: string;
+  productName: string;
+  sku?: string;
+  type: InventoryMovementType;
+  quantityDelta: number; // Positive for stock in, negative for stock out
+  previousStock: number | null;
+  newStock: number | null;
+  unitCostMinorSnapshot: number | null; // Preserved cost snapshot at time of movement
+  referenceType?: 'sale' | 'order' | 'purchase' | 'csv_import' | 'manual';
+  referenceId?: string | null;
+  reason: string;
+  supplier?: string;
+  actorUid: string;
+  actorName: string;
+  timestamp: number;
+  updatedAt: number;
+  version: number;
+}
+
+export const EXPENSE_CATEGORIES = [
+  'Rent',
+  'Transport',
+  'Fuel',
+  'Utilities',
+  'Salaries',
+  'Packaging',
+  'Marketing',
+  'Repairs',
+  'Communication',
+  'Bank charges',
+  'Other',
+] as const;
+
+export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
+
+export interface Expense {
+  id: string;
+  businessId: string;
+  name: string;
+  category: ExpenseCategory;
+  amountMinor: number;
+  expenseDate: number; // Epoch ms
+  paymentMethod: PaymentMethod;
+  supplier: string;
+  description: string;
+  referenceNumber: string;
+  receiptDataUrl?: string; // Compressed receipt image if attached (<= 180KB)
+  receiptName?: string;
+  createdBy: string;
+  createdByName?: string;
+  createdAt: number;
+  updatedAt: number;
+  version: number;
+  deletedAt?: number | null;
+}
+
+export type CsvImportEntityType = 'products' | 'customers' | 'historical_sales';
+
+export interface CsvImportRecord {
+  id: string;
+  businessId: string;
+  entityType: CsvImportEntityType;
+  fileName: string;
+  totalRows: number;
+  importedCount: number;
+  skippedCount: number;
+  errorCount: number;
+  missingCostCount?: number;
+  status: 'completed' | 'partial' | 'failed';
+  summaryNotes: string;
+  importedByUid: string;
+  importedByName: string;
+  timestamp: number;
+  updatedAt: number;
+}
+
+export interface SupportAttachmentMeta {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  previewDataUrl?: string;
+}
+
+export interface SupportReport {
+  id: string;
+  errorCode: string; // DP-ERR-YYYY-NNNNNN
+  businessId: string | null;
+  userUid: string | null;
+  userName?: string;
+  category: 'bug' | 'sync' | 'pos' | 'delivery' | 'account' | 'other';
+  description: string;
+  diagnostics: Record<string, string | number | boolean | null>;
+  attachments: SupportAttachmentMeta[];
+  status: 'saved_locally' | 'pending_sync' | 'submitted' | 'failed';
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type OrderStatus = 'draft' | 'confirmed' | 'in_delivery' | 'fulfilled' | 'cancelled';
+
+export interface Order {
+  id: string;
+  businessId: string;
+  orderNumber: string;
+  customerId: string;
+  customerName: string;
+  items: SaleLineItem[];
+  subtotalMinor?: number;
+  discountMinor?: number;
+  totalMinor: number;
+  amountPaidMinor?: number;
+  paymentStatus?: PaymentStatus;
+  paymentHistory?: PaymentRecord[];
+  status: OrderStatus;
+  deliveryRequired: boolean;
+  deliveryId: string | null;
+  saleId: string | null;
+  notes: string;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+  version: number;
+  deletedAt?: number | null;
+}
+
+export type DeliveryStatus =
+  | 'unassigned'
+  | 'assigned'
+  | 'pending_acceptance'
+  | 'accepted'
+  | 'in_progress'
+  | 'completed'
+  | 'cancelled'
+  | 'expired'
+  | 'reassigned';
+
+export type AssignmentMode = 'owner_self' | 'specific_rider' | 'auto_broadcast';
+
+export interface Delivery {
+  id: string;
+  businessId: string;
+  deliveryNumber: string;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  orderId: string | null;
+  // Destination snapshot — NEVER mutated silently when customer permanent pin changes
+  destinationSnapshot: CustomerLocationSnapshot | null;
+  destinationLocked: boolean;
+  instructions: string;
+  status: DeliveryStatus;
+  assignmentMode: AssignmentMode | null;
+  assignedToUid: string | null;
+  assignedToName: string | null;
+  assignedToRole: MemberRole | null;
+  activeDispatchId: string | null;
+  scheduledAt: number | null;
+  acceptedAt: number | null;
+  startedAt: number | null;
+  completedAt: number | null;
+  completionNotes: string;
+  recipientConfirmationName: string;
+  amountToCollectMinor: number;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+  version: number;
+  deletedAt?: number | null;
+}
+
+export interface DeliveryAssignmentHistory {
+  id: string;
+  businessId: string;
+  deliveryId: string;
+  action: 'assigned' | 'accepted' | 'declined' | 'expired' | 'reassigned' | 'owner_self' | 'started' | 'completed' | 'cancelled';
+  mode: AssignmentMode | null;
+  actorUid: string;
+  actorName: string;
+  assigneeUid: string | null;
+  assigneeName: string | null;
+  reason: string;
+  timestamp: number;
+}
+
+export type RiderAvailabilityState = 'available' | 'busy' | 'unavailable' | 'offline';
+
+export interface RiderAvailability {
+  id?: string; // Composite key `${businessId}_${uid}` to prevent cross-business overwrite in IndexedDB
+  uid: string;
+  businessId: string;
+  displayName: string;
+  email: string;
+  phone: string;
+  state: RiderAvailabilityState;
+  activeDeliveryId: string | null;
+  lastHeartbeatAt: number;
+  updatedAt: number;
+}
+
+export function getRiderAvailabilityId(businessId: string, uid: string): string {
+  return `${businessId}_${uid}`;
+}
+
+export type DispatchStatus = 'open' | 'accepted' | 'all_declined' | 'expired' | 'cancelled';
+
+export interface DeliveryDispatch {
+  id: string;
+  businessId: string;
+  deliveryId: string;
+  deliveryNumber: string;
+  customerName: string;
+  destinationLabel: string;
+  instructions: string;
+  createdByUid: string;
+  createdByName: string;
+  expirySeconds: number;
+  createdAt: number;
+  expiresAt: number;
+  status: DispatchStatus;
+  winnerUid: string | null;
+  winnerName: string | null;
+  acceptedAt: number | null;
+  recipientUids: string[];
+  declinedUids: string[];
+}
+
+export interface DispatchAuditEvent {
+  id: string;
+  businessId: string;
+  deliveryId: string;
+  dispatchId: string | null;
+  eventType: string;
+  actorUid: string;
+  actorName: string;
+  detail: string;
+  timestamp: number;
+}
+
+export interface OperationalNotification {
+  id: string;
+  businessId: string;
+  targetUid: string | 'owners';
+  type:
+    | 'delivery_request'
+    | 'delivery_accepted'
+    | 'delivery_assigned'
+    | 'dispatch_expired'
+    | 'all_declined'
+    | 'delivery_reassigned'
+    | 'invitation'
+    | 'status_change';
+  title: string;
+  body: string;
+  deliveryId?: string;
+  dispatchId?: string;
+  read: boolean;
+  createdAt: number;
+}
+
+export type SyncEntityType =
+  | 'locationPhotos'
+  | 'customers'
+  | 'locationHistory'
+  | 'products'
+  | 'inventoryMovements'
+  | 'sales'
+  | 'orders'
+  | 'expenses'
+  | 'csvImports'
+  | 'deliveries'
+  | 'businessProfile'
+  | 'depotLocation'
+  | 'assignmentHistory'
+  | 'communicationLogs';
+
+export type SyncOperationKind = 'upsert' | 'delete';
+
+export interface SyncQueueItem {
+  operationId: string; // Idempotent unique key
+  businessId: string;
+  entityType: SyncEntityType;
+  entityId: string;
+  operation: SyncOperationKind;
+  payload: unknown;
+  dependsOnEntityIds?: string[]; // Dependency ordering
+  createdAt: number;
+  attempts: number;
+  nextRetryAt: number;
+  lastError: string | null;
+}
+
+export interface CachedSessionContext {
+  id: 'active_session';
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  lastBusinessId: string | null;
+  lastAuthenticatedAt: number;
+}
+
+export type OfflineDbEntityKey =
+  | 'customers'
+  | 'locationHistory'
+  | 'products'
+  | 'inventoryMovements'
+  | 'sales'
+  | 'orders'
+  | 'expenses'
+  | 'csvImports'
+  | 'deliveries'
+  | 'members'
+  | 'invitations'
+  | 'riderAvailability'
+  | 'assignmentHistory'
+  | 'businessProfile'
+  | 'depotLocation';
+
+export interface SyncCheckpoint {
+  id: string; // `${businessId}_${entityKey}`
+  businessId: string;
+  entityKey: OfflineDbEntityKey;
+  lastDocId: string | null;
+  lastUpdatedAt: number;
+  downloadedCount: number;
+  initialComplete: boolean;
+  lastSyncedAt: number | null;
+  lastError: string | null;
+}
+
+export interface ConflictRecord {
+  id: string; // `${businessId}_${entityType}_${entityId}`
+  businessId: string;
+  entityType: SyncEntityType;
+  entityId: string;
+  localRecord: unknown;
+  remoteRecord: unknown;
+  localVersion: number;
+  remoteVersion: number;
+  localUpdatedAt: number;
+  remoteUpdatedAt: number;
+  detectedAt: number;
+  resolvedAt?: number | null;
+  resolution?: 'local' | 'remote' | null;
+}
+
+export type CommunicationChannel = 'sms' | 'whatsapp' | 'email' | 'share_sheet' | 'other';
+
+export type CommunicationStatus =
+  | 'prepared'
+  | 'app_opened'
+  | 'returned_from_share'
+  | 'submitted'
+  | 'accepted_by_provider'
+  | 'provider_confirmed'
+  | 'delivered'
+  | 'read'
+  | 'failed';
+
+export interface DeliveryCommunicationLog {
+  id: string;
+  businessId: string;
+  deliveryId: string;
+  recipientName: string;
+  recipientContact: string;
+  channel: CommunicationChannel;
+  method?: 'app_share' | 'cloud_api';
+  providerMessageId?: string | null;
+  errorMessage?: string | null;
+  initiatedByUid: string;
+  initiatedByName: string;
+  messagePreview: string;
+  status: CommunicationStatus;
+  offlinePendingSync?: boolean;
+  timestamp: number;
+}
+
+export interface OfflineDatabaseStatus {
+  state: 'idle' | 'downloading' | 'complete' | 'incomplete' | 'error';
+  totalDownloaded: number;
+  currentEntity: string | null;
+  lastFullSyncAt: number | null;
+  lastError: string | null;
+  storageWarning: string | null;
+  counts: {
+    customers: number;
+    locationHistory: number;
+    products: number;
+    inventoryMovements: number;
+    sales: number;
+    orders: number;
+    expenses: number;
+    csvImports: number;
+    deliveries: number;
+    members: number;
+    invitations: number;
+    riderAvailability: number;
+    assignmentHistory: number;
+    communicationLogs: number;
+  };
+  quotaUsedBytes: number | null;
+  quotaTotalBytes: number | null;
+}
+
+export type OfflineRegionDetailLevel = 'basic' | 'standard' | 'detailed';
+
+export interface OfflineRegionInfo {
+  id: string;
+  name: string;
+  description: string;
+  placeType?: string;
+  country?: string;
+  adminRegion?: string;
+  isCustom?: boolean;
+  detailLevel?: OfflineRegionDetailLevel;
+  approxAreaKm2?: number;
+  estimatedSizeBytes?: number;
+  bounds: [[number, number], [number, number]]; // [[south, west], [north, east]]
+  zoomLevels: number[];
+  cachedTileCount: number;
+  totalEstimatedTiles: number;
+  downloadedAt: number | null;
+  hasRoadGraph: false; // Web/PWA cannot download native GraphHopper/Valhalla routing graphs yet
+}
+
+export type ThemeMode = 'light' | 'dark' | 'system';
+
+export type TextSizePreset = 'small' | 'default' | 'large' | 'xlarge';
+
+export type WhatsAppAppPreference = 'whatsapp' | 'whatsapp_business' | 'ask';
+
+export interface PosPreferences {
+  defaultPaymentMethod: PaymentMethod;
+  defaultSplitMode: boolean;
+  defaultAllowNegativeStock: boolean;
+  defaultMobilePane: 'catalog' | 'cart';
+  quickCashAmounts: number[];
+  defaultReceiptNote: string;
+}
+
+export interface AppSettings {
+  id: 'app_settings';
+  hasSavedPinBefore: boolean;
+  authInviteDismissedAt: number | null;
+  authInviteShownCount: number;
+  wasOfflineBeforeOnline: boolean;
+  lastActiveBusinessId: string | null;
+  theme: ThemeMode;
+  textSize?: TextSizePreset;
+  distanceUnit: 'km';
+  currency: 'KES';
+  navigationApp: 'google_maps' | 'osm';
+  preferredWhatsAppApp?: WhatsAppAppPreference;
+  posPreferencesByBusiness?: Record<string, PosPreferences>;
+  soundAlertsEnabled: boolean;
+  localMigrationPromptedForBusinessIds: string[];
+}
+
+export interface GpsFix {
+  latitude: number;
+  longitude: number;
+  accuracyMeters: number | null;
+  timestamp: number;
+  isCached: boolean;
+}
+
+export interface RouteStop {
+  id: string;
+  label: string;
+  customerName: string;
+  deliveryId?: string;
+  latitude: number;
+  longitude: number;
+}
+
+export interface ComputedRouteResult {
+  geometry: [number, number][]; // [lat, lng] polyline from real OSRM road network
+  distanceMeters: number;
+  durationSeconds: number;
+  legs: {
+    distanceMeters: number;
+    durationSeconds: number;
+  }[];
+  provider: 'OSRM (OpenStreetMap road network)';
+  computedAt: number;
+}
