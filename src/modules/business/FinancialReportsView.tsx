@@ -76,12 +76,21 @@ export const FinancialReportsView: React.FC = () => {
         amount_kes: fromMinorUnits(report.operatingProfitHeadlineMinor),
         notes: report.hasMissingCostData ? 'Incomplete: includes uncosted sales revenue' : 'Complete cost data',
       },
-      { section: 'Cash Flow', metric: 'Total Collected', amount_kes: fromMinorUnits(report.cashCollectedTotalMinor), notes: 'Actual payments only' },
-      { section: 'Cash Flow', metric: 'Cash Collected', amount_kes: fromMinorUnits(report.collectedCashMinor), notes: '' },
-      { section: 'Cash Flow', metric: 'M-Pesa Collected', amount_kes: fromMinorUnits(report.collectedMpesaMinor), notes: 'Manual records' },
-      { section: 'Cash Flow', metric: 'Bank Transfer Collected', amount_kes: fromMinorUnits(report.collectedBankMinor), notes: 'Manual records' },
-      { section: 'Cash Flow', metric: 'Other Collected', amount_kes: fromMinorUnits(report.collectedOtherMinor), notes: '' },
-      { section: 'Cash Flow', metric: 'Receivables / Unpaid Credit', amount_kes: fromMinorUnits(report.receivablesMinor), notes: 'Owed by customers' },
+      { section: 'Cash Flow', metric: 'Total Collected (Sales)', amount_kes: fromMinorUnits(report.cashCollectedTotalMinor), notes: 'Reconciled payments capped at sale total' },
+      { section: 'Cash Flow', metric: 'Cash Collected (Sales)', amount_kes: fromMinorUnits(report.collectedCashMinor), notes: '' },
+      { section: 'Cash Flow', metric: 'M-Pesa Collected (Sales)', amount_kes: fromMinorUnits(report.collectedMpesaMinor), notes: 'Manual records' },
+      { section: 'Cash Flow', metric: 'Bank Transfer Collected (Sales)', amount_kes: fromMinorUnits(report.collectedBankMinor), notes: 'Manual records' },
+      { section: 'Cash Flow', metric: 'Other Collected (Sales)', amount_kes: fromMinorUnits(report.collectedOtherMinor), notes: '' },
+      { section: 'Cash Flow', metric: 'Refunds (Sales)', amount_kes: fromMinorUnits(report.refundsMinor), notes: 'Deducted from collected totals' },
+      { section: 'Cash Flow', metric: 'Unapplied Overpayment (Sales)', amount_kes: fromMinorUnits(report.overpaymentMinor), notes: 'Excluded from sale revenue' },
+      { section: 'Cash Flow', metric: 'Receivables / Unpaid Credit', amount_kes: fromMinorUnits(report.receivablesMinor), notes: 'Owed by customers on sales' },
+      { section: 'Customer Advances', metric: 'Unconverted Order Advances', amount_kes: fromMinorUnits(report.orderAdvancesCollectedMinor), notes: `${report.unconvertedOrderCount} unconverted order(s); NOT Sales Revenue` },
+      { section: 'Customer Advances', metric: 'Order Advances - Cash', amount_kes: fromMinorUnits(report.orderAdvancesCashMinor), notes: '' },
+      { section: 'Customer Advances', metric: 'Order Advances - M-Pesa', amount_kes: fromMinorUnits(report.orderAdvancesMpesaMinor), notes: 'Manual records' },
+      { section: 'Customer Advances', metric: 'Order Advances - Bank Transfer', amount_kes: fromMinorUnits(report.orderAdvancesBankMinor), notes: 'Manual records' },
+      { section: 'Customer Advances', metric: 'Order Advances - Other', amount_kes: fromMinorUnits(report.orderAdvancesOtherMinor), notes: '' },
+      { section: 'Customer Advances', metric: 'Unconverted Order Pipeline Value', amount_kes: fromMinorUnits(report.unconvertedOrderValueMinor), notes: `Balance pending: KES ${fromMinorUnits(report.unconvertedOrderBalanceMinor)}` },
+      { section: 'Cash Flow', metric: 'Total Cash Inflow incl. Advances', amount_kes: fromMinorUnits(report.totalCashInflowIncludingAdvancesMinor), notes: 'Sales collections + unconverted order advances' },
       {
         section: 'Inventory',
         metric: 'Inventory Value (At Cost)',
@@ -171,17 +180,41 @@ export const FinancialReportsView: React.FC = () => {
 
       {/* Transparency Warnings */}
       {report.hasMissingCostData && (
-        <div className="rounded-[22px] dp-badge-warning p-3.5 flex items-start gap-2.5 text-xs">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <div className="space-y-0.5">
-            <p className="font-bold">Incomplete historical cost data detected</p>
-            <p>
-              {report.missingCostSaleCount} sale(s) ({report.missingCostLineCount} item line(s),{' '}
-              <strong className="tabular-nums">{formatMoney(report.missingCostRevenueMinor)}</strong> revenue) have no
-              recorded purchase cost snapshot. DeliverPin does not invent zero costs — headline profit may be overstated
-              until costs are recorded on future sales or products.
-            </p>
+        <div className="rounded-[22px] dp-badge-warning p-3.5 space-y-2 text-xs">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold">Profitability incomplete — historical cost data missing</p>
+              <p>
+                {report.missingCostSaleCount} sale(s) ({report.missingCostLineCount} item line(s),{' '}
+                <strong className="tabular-nums">{formatMoney(report.missingCostRevenueMinor)}</strong> revenue) have no
+                recorded purchase cost snapshot. DeliverPin does not invent zero costs — operating profit is unverified
+                for uncosted items.
+              </p>
+            </div>
           </div>
+          {report.missingCostSales.length > 0 && (
+            <div className="ml-6 rounded-xl bg-white/70 border border-amber-200/80 divide-y divide-amber-200/60 max-h-40 overflow-y-auto">
+              {report.missingCostSales.slice(0, 12).map((ms) => (
+                <div key={ms.saleId} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[0.6875rem]">
+                  <div className="min-w-0">
+                    <span className="font-mono font-semibold text-[#0A1C3F]">{ms.saleNumber}</span>
+                    <span className="text-slate-600 ml-1.5 truncate">
+                      · {ms.lineItems.map((li) => li.name).join(', ') || 'Missing cost snapshot'}
+                    </span>
+                  </div>
+                  <span className="tabular-nums font-semibold text-amber-800 shrink-0">
+                    {formatMoney(ms.affectedRevenueMinor)}
+                  </span>
+                </div>
+              ))}
+              {report.missingCostSales.length > 12 && (
+                <p className="px-2.5 py-1 text-[0.625rem] text-slate-500">
+                  +{report.missingCostSales.length - 12} more sale(s) with missing cost snapshots
+                </p>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -189,9 +222,10 @@ export const FinancialReportsView: React.FC = () => {
         <div className="rounded-[22px] dp-badge-info p-3.5 flex items-start gap-2.5 text-xs">
           <Info className="w-4 h-4 shrink-0 mt-0.5" />
           <p>
-            Orders linked to sales ({report.linkedOrderCount}) are excluded to prevent double-counting. Open unlinked
-            orders totaling <strong className="tabular-nums">{formatMoney(report.unlinkedOrderValueMinor)}</strong> are
-            not yet counted as completed sales revenue.
+            Orders converted to sales ({report.linkedOrderCount}) are excluded to prevent double-counting.{' '}
+            {report.unconvertedOrderCount} open unconverted order(s) totaling{' '}
+            <strong className="tabular-nums">{formatMoney(report.unconvertedOrderValueMinor)}</strong> are excluded from
+            Sales Revenue until fulfilled.
           </p>
         </div>
       )}
@@ -226,10 +260,12 @@ export const FinancialReportsView: React.FC = () => {
         </div>
         <div className="rounded-2xl dp-metric-card-emphasis p-3 flex items-center justify-between gap-3">
           <div className="min-w-0">
-            <p className="text-xs font-bold text-[#0A1C3F] dark:text-slate-100">Operating profit (headline)</p>
+            <p className="text-xs font-bold text-[#0A1C3F] dark:text-slate-100">
+              {report.isProfitabilityComplete ? 'Operating profit' : 'Operating profit (Incomplete — unverified)'}
+            </p>
             <p className="text-[0.6875rem] text-slate-600 dark:text-slate-300">
               {report.hasMissingCostData
-                ? 'Net sales − Known COGS − Expenses (incomplete cost data)'
+                ? 'Net sales − Known COGS − Expenses (excludes missing cost snapshots)'
                 : 'Net sales − COGS − Expenses'}
             </p>
           </div>
@@ -248,12 +284,23 @@ export const FinancialReportsView: React.FC = () => {
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Banknote className="w-4 h-4 text-[#0D9488]" />
-            <h3 className="text-sm font-bold text-[#0A1C3F]">Cash Flow &amp; Collections</h3>
+            <h3 className="text-sm font-bold text-[#0A1C3F]">Cash Flow &amp; Collections (Sales)</h3>
           </div>
-          <span className="text-[0.6875rem] text-slate-500">Actual payments only</span>
+          <span className="text-[0.6875rem] text-slate-500">Reconciled payments only</span>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-          <MetricCard label="Total collected" value={formatMoney(report.cashCollectedTotalMinor)} accent="teal" />
+          <MetricCard
+            label="Total collected (sales)"
+            value={formatMoney(report.cashCollectedTotalMinor)}
+            accent="teal"
+            hint={
+              report.refundsMinor > 0
+                ? `Net of ${formatMoney(report.refundsMinor)} refund(s)`
+                : report.overpaymentMinor > 0
+                  ? `${formatMoney(report.overpaymentMinor)} overpayment excluded`
+                  : undefined
+            }
+          />
           <MetricCard label="Cash" value={formatMoney(report.collectedCashMinor)} />
           <MetricCard label="M-Pesa (manual)" value={formatMoney(report.collectedMpesaMinor)} />
           <MetricCard label="Bank transfer" value={formatMoney(report.collectedBankMinor)} />
@@ -265,6 +312,61 @@ export const FinancialReportsView: React.FC = () => {
             hint="Not counted as cash"
           />
         </div>
+        {(report.refundsMinor > 0 || report.overpaymentMinor > 0) && (
+          <div className="flex flex-wrap items-center gap-3 pt-1 text-[0.6875rem] text-slate-600">
+            {report.refundsMinor > 0 && (
+              <span>
+                Refunds deducted: <strong className="tabular-nums text-red-700">{formatMoney(report.refundsMinor)}</strong>
+              </span>
+            )}
+            {report.overpaymentMinor > 0 && (
+              <span>
+                Unapplied overpayment:{' '}
+                <strong className="tabular-nums text-amber-700">{formatMoney(report.overpaymentMinor)}</strong>
+              </span>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Section 2b: Customer Advances / Unconverted Orders (Strictly Separate from Sales Revenue) */}
+      <section className="rounded-[26px] dp-glass-prominent p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Info className="w-4 h-4 text-[#0A1C3F]" />
+            <h3 className="text-sm font-bold text-[#0A1C3F]">Customer Advances (Unconverted Orders)</h3>
+          </div>
+          <span className="text-[0.6875rem] text-slate-500">
+            {report.unconvertedOrderCount} order(s) · Not Sales Revenue
+          </span>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <MetricCard
+            label="Deposits collected"
+            value={formatMoney(report.orderAdvancesCollectedMinor)}
+            accent={report.orderAdvancesCollectedMinor > 0 ? 'teal' : undefined}
+            hint="Pending fulfillment"
+          />
+          <MetricCard label="Pipeline order value" value={formatMoney(report.unconvertedOrderValueMinor)} />
+          <MetricCard
+            label="Balance remaining"
+            value={formatMoney(report.unconvertedOrderBalanceMinor)}
+            accent={report.unconvertedOrderBalanceMinor > 0 ? 'amber' : undefined}
+          />
+          <MetricCard
+            label="All cash inflow"
+            value={formatMoney(report.totalCashInflowIncludingAdvancesMinor)}
+            hint="Sales + order advances"
+          />
+        </div>
+        {report.orderAdvancesCollectedMinor > 0 && (
+          <div className="flex flex-wrap gap-3 text-[0.6875rem] text-slate-600 pt-1 border-t border-slate-200/60">
+            <span>Cash: <strong className="tabular-nums">{formatMoney(report.orderAdvancesCashMinor)}</strong></span>
+            <span>M-Pesa: <strong className="tabular-nums">{formatMoney(report.orderAdvancesMpesaMinor)}</strong></span>
+            <span>Bank: <strong className="tabular-nums">{formatMoney(report.orderAdvancesBankMinor)}</strong></span>
+            <span>Other: <strong className="tabular-nums">{formatMoney(report.orderAdvancesOtherMinor)}</strong></span>
+          </div>
+        )}
       </section>
 
       {/* Section 3: Inventory Valuation & Expense Breakdown */}

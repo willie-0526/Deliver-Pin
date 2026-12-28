@@ -43,6 +43,7 @@ import {
   buildNavigationHref,
   formatCoords,
   haversineDistanceMeters,
+  openGoogleMapsNavigation,
 } from '../../core/phone';
 import { findDownloadedRegionForLocation } from '../../core/offlineMaps';
 import { computeRoadRoute, formatDistanceKm, formatDuration } from '../../core/routing';
@@ -61,6 +62,8 @@ interface DeliveriesAndRouteViewProps {
   onOpenDepotSetup: () => void;
   initialSubTab?: 'deliveries' | 'route';
   onClearInitialSubTab?: () => void;
+  initialDeliveryId?: string | null;
+  onClearNotificationTarget?: () => void;
   onSelectCustomer?: (customer: Customer) => void;
 }
 
@@ -108,6 +111,8 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   onOpenDepotSetup,
   initialSubTab,
   onClearInitialSubTab,
+  initialDeliveryId,
+  onClearNotificationTarget,
   onSelectCustomer,
 }) => {
   const {
@@ -126,7 +131,10 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     settings,
     workspaceId,
     saveDelivery,
+    deliveryCollections,
+    reconcileDeliveryToOrderAndSale,
   } = useApp();
+  const [reconcilingId, setReconcilingId] = useState<string | null>(null);
 
   const deliveriesStack = navSnapshot.sectionStacks.deliveries;
   const subTab: 'deliveries' | 'route' =
@@ -159,6 +167,21 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   const [computingRoute, setComputingRoute] = useState(false);
   const [mapExpanded, setMapExpanded] = useState(false);
   const [mapDisplayMode, setMapDisplayMode] = useState<'in_app' | 'external'>('in_app');
+
+  useEffect(() => {
+    if (initialDeliveryId) {
+      const target = deliveries.find((d) => d.id === initialDeliveryId);
+      if (target) {
+        if (target.status === 'in_progress') setStatusTab('out');
+        else if (target.status === 'completed') setStatusTab('delivered');
+        else if (target.status === 'cancelled') setStatusTab('failed');
+        else setStatusTab('pending');
+        setSearchQuery(target.deliveryNumber || target.customerName || '');
+      }
+      onClearNotificationTarget?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialDeliveryId]);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -385,6 +408,29 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
    * Local-first status updates — always works offline and locally without gating on user auth,
    * and syncs silently to Firestore when signed in to a cloud business.
    */
+  const handleReconcile = async (d: Delivery) => {
+    if (reconcilingId) return;
+    setReconcilingId(d.id);
+    try {
+      const res = await reconcileDeliveryToOrderAndSale(d.id);
+      if (res.sale) {
+        setStatusMessage(
+          `${d.deliveryNumber} reconciled to ${d.orderNumber || 'order'} → Sale ${res.sale.saleNumber}${res.alreadyConverted ? ' (already converted)' : ''}.`
+        );
+      } else {
+        setStatusMessage(`${d.deliveryNumber} payments reconciled to ${d.orderNumber || 'order'}.`);
+      }
+    } catch (err) {
+      setStatusMessage(
+        err instanceof Error
+          ? `Reconciliation failed (delivery preserved): ${err.message}`
+          : 'Reconciliation failed. Please retry.'
+      );
+    } finally {
+      setReconcilingId(null);
+    }
+  };
+
   const handleStatusUpdate = async (
     d: Delivery,
     next: 'in_progress' | 'completed' | 'cancelled',
@@ -394,8 +440,8 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     const updated: Delivery = {
       ...d,
       status: next,
-      startedAt: next === 'in_progress' ? now : d.startedAt,
-      completedAt: next === 'completed' ? now : d.completedAt,
+      startedAt: next === 'in_progress' ? d.startedAt || now : d.startedAt,
+      completedAt: next === 'completed' ? d.completedAt || now : d.completedAt,
       completionNotes: note ? clampString(note, LIMITS.NOTES_MAX) : d.completionNotes,
       updatedAt: now,
     };
@@ -408,9 +454,43 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
           name: user.displayName || user.email || 'Owner',
         }).catch(() => {});
       }
+      if (next === 'in_progress') {
+        if (d.destinationSnapshot) {
+          const navRes = openGoogleMapsNavigation(
+            d.destinationSnapshot.latitude,
+            d.destinationSnapshot.longitude,
+            settings?.navigationApp || 'google_maps'
+          );
+          if (!navRes.launched) {
+            setStatusMessage(`${d.deliveryNumber} marked out for delivery. ${navRes.error || 'Could not open maps app.'}`);
+            return;
+          }
+        } else {
+          setStatusMessage(`${d.deliveryNumber} marked out for delivery (no pinned coordinates available).`);
+          return;
+        }
+      }
       if (next === 'completed' || next === 'cancelled') {
         setSelectedStopIds((prev) => prev.filter((id) => id !== d.id));
         setComputedRoute(null);
+      }
+      if (next === 'completed' && d.orderId) {
+        try {
+          const res = await reconcileDeliveryToOrderAndSale(updated.id);
+          if (res.sale) {
+            setStatusMessage(
+              `${d.deliveryNumber} delivered & converted to Sale ${res.sale.saleNumber}${res.alreadyConverted ? ' (already converted)' : ''}.`
+            );
+            return;
+          }
+        } catch (recErr) {
+          setStatusMessage(
+            `${d.deliveryNumber} marked delivered, but order/sale reconciliation needs retry: ${
+              recErr instanceof Error ? recErr.message : 'Unknown error'
+            }`
+          );
+          return;
+        }
       }
       const label = next === 'completed' ? 'delivered' : next === 'cancelled' ? 'failed / cancelled' : 'out for delivery';
       setStatusMessage(`${d.deliveryNumber} marked ${label}.`);
@@ -575,6 +655,11 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-[#0A1C3F]">{d.customerName}</span>
                           <span className="text-[0.6875rem] font-mono text-slate-500">{d.deliveryNumber}</span>
+                          {d.orderNumber && (
+                            <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-mono font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                              {d.orderNumber}
+                            </span>
+                          )}
                           <span
                             className={`px-2.5 py-0.5 rounded-full text-[0.625rem] font-bold uppercase tracking-wide ${
                               d.status === 'completed'
@@ -588,6 +673,16 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           >
                             {d.status === 'cancelled' ? 'Failed' : d.status.replace('_', ' ')}
                           </span>
+                          {d.collectionPendingReconciliation && (
+                            <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-bold bg-amber-50 text-amber-800 border border-amber-300">
+                              Pending reconciliation
+                            </span>
+                          )}
+                          {d.reconciledSaleId && (
+                            <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-semibold bg-teal-50 text-[#0F766E] border border-teal-200">
+                              Reconciled
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs text-slate-600 mt-0.5">
                           {d.destinationSnapshot
@@ -598,6 +693,31 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                             : 'No pinned coordinates snapshot'}
                           {d.assignedToName ? ` · Assigned to ${d.assignedToName}` : ''}
                         </p>
+                        {d.gpsArrivalAt && (
+                          <p className="text-[0.6875rem] text-[#0F766E] mt-0.5">
+                            GPS arrival logged {new Date(d.gpsArrivalAt).toLocaleTimeString()}
+                            {typeof d.gpsArrivalDistanceMeters === 'number'
+                              ? ` (${Math.round(d.gpsArrivalDistanceMeters)} m)`
+                              : ''}
+                          </p>
+                        )}
+                        {(() => {
+                          const cols = deliveryCollections.filter((c) => c.deliveryId === d.id);
+                          if (cols.length === 0) return null;
+                          const totalCol = cols.reduce((sum, c) => sum + c.amountMinor, 0);
+                          return (
+                            <p className="text-[0.6875rem] text-slate-700 mt-0.5 font-medium">
+                              Rider logged {cols.length} payment(s) ·{' '}
+                              <span className="tabular-nums font-bold">{formatMoney(totalCol)}</span>
+                              {d.collectionOutcome ? ` (${d.collectionOutcome.replace(/_/g, ' ')})` : ''}
+                            </p>
+                          );
+                        })()}
+                        {d.reconciliationError && (
+                          <p className="text-[0.6875rem] text-red-700 mt-0.5 font-medium">
+                            Reconciliation error: {d.reconciliationError}
+                          </p>
+                        )}
                         {d.instructions && (
                           <p className="text-xs text-slate-600 mt-1">Note: {d.instructions}</p>
                         )}
@@ -633,28 +753,13 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/60">
-                      {d.destinationSnapshot && (
-                        <a
-                          href={buildNavigationHref(
-                            d.destinationSnapshot.latitude,
-                            d.destinationSnapshot.longitude,
-                            settings?.navigationApp || 'google_maps'
-                          )}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-navy-cta text-xs font-semibold"
-                        >
-                          <Navigation className="w-3.5 h-3.5" />
-                          Navigate
-                        </a>
-                      )}
-
                       {isOpen && d.status !== 'in_progress' && (
                         <button
                           type="button"
                           onClick={() => void handleStatusUpdate(d, 'in_progress')}
-                          className="px-3.5 py-1.5 rounded-full dp-glass-control text-[#0A1C3F] text-xs font-semibold"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-navy-cta text-xs font-semibold"
                         >
+                          <Navigation className="w-3.5 h-3.5" />
                           Start Delivery
                         </button>
                       )}
@@ -683,6 +788,29 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           Failed
                         </button>
                       )}
+
+                      {d.status === 'completed' &&
+                        (!d.deliveryOutcome || d.deliveryOutcome === 'completed') &&
+                        d.orderId &&
+                        !d.reconciledSaleId &&
+                        (isOwner ||
+                          permissions.canManageOrders ||
+                          permissions.canManageSales ||
+                          permissions.canManageDeliveries) && (
+                          <button
+                            type="button"
+                            disabled={reconcilingId === d.id}
+                            onClick={() => void handleReconcile(d)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-orange-cta text-xs font-bold disabled:opacity-50"
+                          >
+                            {reconcilingId === d.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            )}
+                            Record Sale
+                          </button>
+                        )}
 
                       {canAssign && (
                         <button
@@ -931,7 +1059,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                 )}
               </div>
 
-              {/* Per-stop execution cards with Navigate / Delivered / Skip / Failed / Details */}
+              {/* Per-stop execution cards with Start Delivery / Delivered / Skip / Failed / Details */}
               {orderedRouteStops.length > 0 && (
                 <div className="space-y-2">
                   <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
@@ -961,19 +1089,16 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <a
-                            href={buildNavigationHref(
-                              stop.latitude,
-                              stop.longitude,
-                              settings?.navigationApp || 'google_maps'
-                            )}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 px-3 py-1 rounded-full dp-glass-navy-cta text-[0.6875rem] font-semibold"
-                          >
-                            <Navigation className="w-3 h-3" />
-                            Navigate
-                          </a>
+                          {delivery && delivery.status !== 'completed' && delivery.status !== 'cancelled' && delivery.status !== 'in_progress' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleStatusUpdate(delivery, 'in_progress')}
+                              className="inline-flex items-center gap-1 px-3 py-1 rounded-full dp-glass-navy-cta text-[0.6875rem] font-semibold"
+                            >
+                              <Navigation className="w-3 h-3" />
+                              Start Delivery
+                            </button>
+                          )}
                           {delivery && (
                             <button
                               type="button"

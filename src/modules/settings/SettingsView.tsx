@@ -24,6 +24,8 @@ import {
   Type,
   UserCheck,
   UserCog,
+  Volume2,
+  Vibrate,
 } from 'lucide-react';
 import { GlassSelect } from '../../components/GlassSelect';
 import { GlobalOfflineMapsPanel } from '../../components/GlobalOfflineMapsPanel';
@@ -51,8 +53,21 @@ import {
   type PosSecurityStatus,
 } from '../../core/posSecurity/posAccessService';
 import { TEXT_SIZE_OPTIONS, normalizeTextSize } from '../../core/theme';
+import {
+  getNotificationPermissionState,
+  getVisibleNotificationCategories,
+  isNativeAndroidNotificationHost,
+  NOTIFICATION_CATEGORY_META,
+  normalizeNotificationPreferences,
+  openNotificationSettings,
+  requestNotificationPermission,
+  syncNotificationPreferencesToHost,
+  type NotificationPermissionState,
+} from '../../core/notifications';
 import { usePWAInstall } from '../../core/usePWAInstall';
 import type {
+  NotificationCategory,
+  NotificationPreferences,
   PaymentMethod,
   PosPreferences,
   TextSizePreset,
@@ -230,6 +245,78 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const effectiveUser = user || cachedUserDisplay;
   const waApps = getAvailableWhatsAppApps();
   const canManagePosSecurity = isOwner || (!user && !activeBusiness);
+
+  const [notifPermission, setNotifPermission] = useState<NotificationPermissionState>(() =>
+    getNotificationPermissionState()
+  );
+  const [notifBusy, setNotifBusy] = useState(false);
+  const [notifMessage, setNotifMessage] = useState<string | null>(null);
+  const isAndroidHost = isNativeAndroidNotificationHost();
+  const notifPrefs = normalizeNotificationPreferences(
+    settings?.notificationPreferences,
+    settings?.soundAlertsEnabled
+  );
+  const visibleNotifCategories = getVisibleNotificationCategories(
+    activeMembership?.role ?? null,
+    activeMembership?.permissions ?? null,
+    activeMembership?.hasRiderAccess
+  );
+
+  useEffect(() => {
+    if (category !== 'notifications') return;
+    const refresh = () => setNotifPermission(getNotificationPermissionState());
+    refresh();
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [category]);
+
+  const handleRequestNotifications = async () => {
+    setNotifBusy(true);
+    setNotifMessage(null);
+    try {
+      const next = await requestNotificationPermission();
+      setNotifPermission(next);
+      if (next === 'granted') {
+        setNotifMessage('Notifications are enabled on this device.');
+      } else if (next === 'denied') {
+        setNotifMessage(
+          isAndroidHost
+            ? 'Notifications are blocked. Open Android Settings to turn them on anytime.'
+            : 'Notifications are blocked in your browser settings. You can allow them anytime.'
+        );
+      } else if (next === 'unsupported') {
+        setNotifMessage('System notifications are not supported in this browser environment.');
+      } else {
+        window.setTimeout(() => setNotifPermission(getNotificationPermissionState()), 1200);
+      }
+    } finally {
+      setNotifBusy(false);
+    }
+  };
+
+  const handleOpenNotifSettings = () => {
+    const opened = openNotificationSettings();
+    if (!opened) {
+      setNotifMessage('Open your device or browser settings and allow notifications for DeliverPin.');
+    }
+  };
+
+  const handleUpdateNotifPrefs = async (patch: Partial<NotificationPreferences>) => {
+    const next: NotificationPreferences = {
+      ...notifPrefs,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    syncNotificationPreferencesToHost(next);
+    await updateSettings({
+      notificationPreferences: next,
+      soundAlertsEnabled: next.soundEnabled,
+    });
+  };
 
   useEffect(() => {
     if (activeBusiness) {
@@ -511,17 +598,204 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {category === 'notifications' && (
         <div className="space-y-4 text-xs">
-          <section className="rounded-[24px] dp-glass-regular p-5 space-y-2.5 leading-relaxed text-slate-600 dark:text-slate-300">
-            <div className="flex items-center gap-2 text-[#0A1C3F] dark:text-slate-100">
-              <Bell className="w-4 h-4 text-[#FF6B00] shrink-0" />
-              <h2 className="text-sm font-bold">Operational Alerts</h2>
+          {/* Permission benefits & explicit request card */}
+          <section className="rounded-[24px] dp-glass-regular p-5 space-y-3 leading-relaxed text-slate-600 dark:text-slate-300">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[#0A1C3F] dark:text-slate-100">
+                <Bell className="w-4 h-4 text-[#FF6B00] shrink-0" />
+                <h2 className="text-sm font-bold">Stay updated on orders &amp; deliveries</h2>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-full text-[0.6875rem] font-bold border ${
+                  notifPermission === 'granted'
+                    ? 'dp-badge-success'
+                    : notifPermission === 'denied'
+                      ? 'dp-badge-warning'
+                      : 'dp-badge-info'
+                }`}
+              >
+                {notifPermission === 'granted'
+                  ? 'Enabled'
+                  : notifPermission === 'denied'
+                    ? 'Blocked'
+                    : notifPermission === 'unsupported'
+                      ? 'In-app only'
+                      : 'Not enabled'}
+              </span>
             </div>
+
             <p>
-              Rider dispatch broadcasts and delivery updates appear inside the workspace notification bell while using the app.
+              Notifications let you react quickly when a new order comes in, a rider gets assigned or arrives at a customer location, a payment is logged, or a delivery needs review. Lock-screen alerts hide customer phone numbers, coordinates, and exact amounts for privacy.
             </p>
-            <p className="text-[0.6875rem]">
-              Background push notifications are not enabled in this version.
-            </p>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {notifPermission !== 'granted' && notifPermission !== 'unsupported' && (
+                <button
+                  type="button"
+                  disabled={notifBusy}
+                  onClick={() => void handleRequestNotifications()}
+                  className="px-5 min-h-[42px] rounded-full dp-glass-orange-cta text-xs font-bold inline-flex items-center gap-2 disabled:opacity-50"
+                >
+                  {notifBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Bell className="w-3.5 h-3.5" />}
+                  Enable Notifications
+                </button>
+              )}
+
+              {(notifPermission === 'denied' || (isAndroidHost && notifPermission === 'granted')) && (
+                <button
+                  type="button"
+                  onClick={handleOpenNotifSettings}
+                  className="px-4 min-h-[42px] rounded-full dp-glass-navy-cta text-xs font-semibold"
+                >
+                  {isAndroidHost ? 'Open Android Settings' : 'Notification Settings'}
+                </button>
+              )}
+            </div>
+
+            {notifPermission === 'denied' && (
+              <p className="text-[0.6875rem] text-amber-800 dark:text-amber-300 font-medium">
+                {isAndroidHost
+                  ? 'Notifications were turned off. You can still use DeliverPin normally and re-enable them anytime in Android Settings.'
+                  : 'Notifications are blocked in your browser. You will still see alerts inside the DeliverPin bell icon.'}
+              </p>
+            )}
+
+            {notifMessage && (
+              <p className="text-[0.6875rem] font-semibold text-[#0F766E] dark:text-teal-300">
+                {notifMessage}
+              </p>
+            )}
+          </section>
+
+          {/* Role & permission-aware category preferences */}
+          <section className="rounded-[24px] dp-glass-regular p-5 space-y-3">
+            <div>
+              <h2 className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">
+                Alert categories
+              </h2>
+              <p className="text-[0.6875rem] text-slate-600 dark:text-slate-300 mt-0.5">
+                Only categories allowed for your current role and permissions are shown.
+              </p>
+            </div>
+            <div className="divide-y divide-slate-200/70 dark:divide-slate-700/60">
+              {visibleNotifCategories.map((catId: NotificationCategory) => {
+                const meta = NOTIFICATION_CATEGORY_META[catId];
+                const enabled = notifPrefs[catId];
+                return (
+                  <div
+                    key={catId}
+                    className="py-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#0A1C3F] dark:text-slate-100">
+                        {meta.label}
+                      </p>
+                      <p className="text-[0.6875rem] text-slate-600 dark:text-slate-300 mt-0.5">
+                        {meta.description}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={enabled}
+                      aria-label={`Toggle ${meta.label}`}
+                      onClick={() =>
+                        void handleUpdateNotifPrefs({ [catId]: !enabled } as Partial<NotificationPreferences>)
+                      }
+                      className={`relative w-11 h-6 rounded-full shrink-0 transition-colors border ${
+                        enabled
+                          ? 'bg-[#0D9488] border-[#0F766E]'
+                          : 'bg-slate-300/80 dark:bg-slate-700 border-slate-400/50'
+                      }`}
+                    >
+                      <span
+                        className={`block w-4.5 h-4.5 rounded-full bg-white shadow transition-transform mt-[2px] ${
+                          enabled ? 'translate-x-[22px]' : 'translate-x-[2px]'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Sound & vibration controls */}
+          <section className="rounded-[24px] dp-glass-regular p-5 space-y-3">
+            <h2 className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">
+              Sound &amp; vibration
+            </h2>
+            <div className="divide-y divide-slate-200/70 dark:divide-slate-700/60">
+              <div className="py-2.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Volume2 className="w-4 h-4 text-[#0A1C3F] dark:text-slate-200 shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold text-[#0A1C3F] dark:text-slate-100">
+                      Notification sound
+                    </p>
+                    <p className="text-[0.6875rem] text-slate-600 dark:text-slate-300">
+                      Play a tone for new DeliverPin alerts.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={notifPrefs.soundEnabled}
+                  aria-label="Toggle notification sound"
+                  onClick={() => void handleUpdateNotifPrefs({ soundEnabled: !notifPrefs.soundEnabled })}
+                  className={`relative w-11 h-6 rounded-full shrink-0 transition-colors border ${
+                    notifPrefs.soundEnabled
+                      ? 'bg-[#0D9488] border-[#0F766E]'
+                      : 'bg-slate-300/80 dark:bg-slate-700 border-slate-400/50'
+                  }`}
+                >
+                  <span
+                    className={`block w-4.5 h-4.5 rounded-full bg-white shadow transition-transform mt-[2px] ${
+                      notifPrefs.soundEnabled ? 'translate-x-[22px]' : 'translate-x-[2px]'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="py-2.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Vibrate className="w-4 h-4 text-[#0A1C3F] dark:text-slate-200 shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold text-[#0A1C3F] dark:text-slate-100">
+                      Vibration
+                    </p>
+                    <p className="text-[0.6875rem] text-slate-600 dark:text-slate-300">
+                      Vibrate on supported Android devices when alerts arrive.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={notifPrefs.vibrationEnabled}
+                  aria-label="Toggle notification vibration"
+                  onClick={() =>
+                    void handleUpdateNotifPrefs({ vibrationEnabled: !notifPrefs.vibrationEnabled })
+                  }
+                  className={`relative w-11 h-6 rounded-full shrink-0 transition-colors border ${
+                    notifPrefs.vibrationEnabled
+                      ? 'bg-[#0D9488] border-[#0F766E]'
+                      : 'bg-slate-300/80 dark:bg-slate-700 border-slate-400/50'
+                  }`}
+                >
+                  <span
+                    className={`block w-4.5 h-4.5 rounded-full bg-white shadow transition-transform mt-[2px] ${
+                      notifPrefs.vibrationEnabled ? 'translate-x-[22px]' : 'translate-x-[2px]'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section className="rounded-[24px] dp-glass-regular p-4 text-[0.6875rem] text-slate-600 dark:text-slate-300 leading-relaxed">
+            In-app bell notifications and local arrival alerts work right away. Background Android push alerts when the app is closed activate once Firebase Cloud Messaging (<code className="font-mono">google-services.json</code>) and the server notification worker are deployed for your Firebase project.
           </section>
         </div>
       )}

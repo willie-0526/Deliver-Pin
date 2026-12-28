@@ -124,6 +124,43 @@ service cloud.firestore {
         && isBoundedStr(incoming().displayName, 160)
         && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'phone', 'updatedAt', 'serverUpdatedAt']);
       allow delete: if false;
+
+      // Per-device push notification tokens (strictly isolated to owner UID)
+      match /devices/{deviceId} {
+        allow get, list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create, update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(deviceId)
+          && request.auth.uid == userId
+          && incoming().uid == request.auth.uid
+          && incoming().deviceId == deviceId
+          && incoming().platform in ['android', 'web']
+          && incoming().token is string && incoming().token.size() >= 10 && incoming().token.size() <= 4096
+          && incoming().active is bool
+          && (!('businessIds' in incoming()) || (incoming().businessIds is list && incoming().businessIds.size() <= 50))
+          && incoming().keys().hasOnly([
+            'deviceId', 'uid', 'token', 'platform', 'businessIds',
+            'appVersion', 'active', 'createdAt', 'updatedAt', 'lastRefreshedAt'
+          ]);
+        allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      }
+
+      // Per-user notification preferences (strictly isolated to owner UID)
+      match /preferences/{prefId} {
+        allow get, list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create, update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(prefId)
+          && request.auth.uid == userId
+          && prefId == 'notifications'
+          && incoming().keys().hasOnly([
+            'new_orders', 'delivery_assignments', 'delivery_progress',
+            'arrival_alerts', 'payment_updates', 'reconciliation_updates',
+            'business_activity', 'low_stock_alerts', 'soundEnabled',
+            'vibrationEnabled', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
     }
 
     // --- User Membership Directory (strictly scoped to own UID) ---
@@ -654,12 +691,16 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'assignedToUid', 'assignedToName', 'assignedToRole',
                 'acceptedAt', 'startedAt', 'completedAt', 'completionNotes',
-                'recipientConfirmationName', 'updatedAt', 'version', 'serverSyncedAt'
+                'recipientConfirmationName', 'arrivalRadiusMeters', 'gpsArrivalAt',
+                'gpsArrivalLat', 'gpsArrivalLng', 'gpsArrivalAccuracyMeters',
+                'gpsArrivalDistanceMeters', 'handoverConfirmedAt', 'deliveryOutcome',
+                'collectionOutcome', 'collectedTotalMinor', 'collectionPendingReconciliation',
+                'updatedAt', 'version', 'serverSyncedAt'
               ])
               && (
                 (existing().assignedToUid == request.auth.uid
                   && incoming().assignedToUid == existing().assignedToUid
-                  && incoming().status in ['accepted', 'in_progress', 'completed'])
+                  && incoming().status in ['accepted', 'in_progress', 'completed', 'cancelled'])
                 || (existing().status == 'pending_acceptance'
                   && incoming().assignedToUid == request.auth.uid
                   && incoming().assignedToRole == 'rider'
@@ -670,6 +711,35 @@ service cloud.firestore {
             )
           );
         allow delete: if false;
+      }
+
+      // Append-only Rider Delivery Collections (riders cannot write /orders, /sales, or /customers)
+      match /deliveryCollections/{collectionId} {
+        allow get: if isValidId(collectionId) && (
+          isBusinessStaffOrOwner(businessId)
+          || (isBusinessRider(businessId) && existing().recordedBy == request.auth.uid)
+        );
+        allow list: if isBusinessStaffOrOwner(businessId) || (
+          isBusinessRider(businessId) && resource.data.recordedBy == request.auth.uid
+        );
+        allow create: if isEmailVerified()
+          && isValidId(collectionId)
+          && isBusinessRider(businessId)
+          && incoming().id == collectionId
+          && incoming().businessId == businessId
+          && incoming().recordedBy == request.auth.uid
+          && incoming().verificationType == 'manual'
+          && incoming().method in ['cash', 'mpesa', 'bank_transfer', 'other']
+          && isNonNegNumber(incoming().amountMinor)
+          && incoming().deliveryId is string
+          && isValidId(incoming().deliveryId)
+          && exists(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(incoming().deliveryId))
+          && get(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(incoming().deliveryId)).data.assignedToUid == request.auth.uid
+          && incoming().recordedAt is number
+          && (!('reference' in incoming()) || incoming().reference == null || isBoundedStr(incoming().reference, 80))
+          && (!('notes' in incoming()) || incoming().notes == null || isBoundedStr(incoming().notes, 500))
+          && (!('recordedByName' in incoming()) || isBoundedStr(incoming().recordedByName, 160));
+        allow update, delete: if false;
       }
 
       // Rider Availability & Presence Heartbeat
@@ -797,6 +867,33 @@ service cloud.firestore {
         ) && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
         allow delete: if false;
       }
+
+      // Append-only notification trigger events processed server-side by Cloud Functions
+      match /notificationEvents/{eventId} {
+        allow get, list: if false;
+        allow create: if isEmailVerified()
+          && isValidId(eventId)
+          && hasActiveMembership(businessId)
+          && incoming().businessId == businessId
+          && incoming().actorUid == request.auth.uid
+          && incoming().type in [
+            'new_order', 'order_assigned', 'order_reassigned', 'order_cancelled', 'order_refunded',
+            'delivery_request', 'delivery_assigned', 'delivery_reassigned', 'delivery_accepted',
+            'delivery_started', 'delivery_arrived', 'handover_completed', 'handover_failed',
+            'dispatch_expired', 'all_declined', 'payment_recorded', 'reconciliation_completed',
+            'reconciliation_attention', 'low_stock', 'invitation', 'status_change'
+          ]
+          && isBoundedStr(incoming().title, 120)
+          && isBoundedStr(incoming().body, 300)
+          && (!('targetUids' in incoming()) || (incoming().targetUids is list && incoming().targetUids.size() <= 100))
+          && incoming().createdAt is number;
+        allow update, delete: if false;
+      }
+    }
+
+    // Server-only notification delivery idempotency ledger
+    match /notificationDeliveries/{deliveryId} {
+      allow read, write: if false;
     }
 
     // --- Support / Problem Reports (Restricted: creator can get own report; NO public list) ---

@@ -433,12 +433,19 @@ export type PaymentMethod = 'cash' | 'mpesa' | 'bank_transfer' | 'credit' | 'oth
 
 export interface PaymentRecord {
   id: string; // Idempotent payment ID to prevent duplicates on retry
+  type?: 'payment' | 'refund'; // Defaults to 'payment' for legacy records
   method: PaymentMethod;
-  amountMinor: number;
+  amountMinor: number; // Always positive minor units; type === 'refund' reverses collected amount
   reference?: string;
   notes?: string;
   recordedBy: string;
+  recordedByName?: string;
   recordedAt: number;
+  businessId?: string;
+  orderId?: string | null;
+  saleId?: string | null;
+  deliveryId?: string | null;
+  source?: 'order' | 'sale' | 'pos' | 'delivery' | 'manual';
   verificationType: 'manual'; // Always explicit: manual recording != live M-Pesa API verification
 }
 
@@ -455,8 +462,8 @@ export interface SaleLineItem {
   lineTotalMinor: number;
 }
 
-export type SaleSource = 'standard' | 'pos' | 'csv_import';
-export type LocalSyncBadge = 'saved_locally' | 'pending_sync' | 'synced' | 'sync_failed';
+export type SaleSource = 'standard' | 'pos' | 'csv_import' | 'order_conversion';
+export type LocalSyncBadge = 'saved_locally' | 'pending_sync' | 'synced' | 'sync_failed' | 'conflict';
 
 export interface Sale {
   id: string;
@@ -478,6 +485,12 @@ export interface Sale {
   paymentHistory?: PaymentRecord[];
   splitPayments?: PaymentRecord[];
   source?: SaleSource;
+  orderId?: string | null;
+  orderNumber?: string | null;
+  deliveryId?: string | null;
+  convertedAt?: number | null;
+  convertedBy?: string | null;
+  inventoryDeducted?: boolean;
   missingCostFlag?: boolean; // True when one or more items lack a recorded purchase cost snapshot
   notes: string;
   createdBy: string;
@@ -616,6 +629,16 @@ export interface Order {
   deliveryRequired: boolean;
   deliveryId: string | null;
   saleId: string | null;
+  saleNumber?: string | null;
+  fulfilledAt?: number | null;
+  fulfilledBy?: string | null;
+  convertedAt?: number | null;
+  convertedBy?: string | null;
+  cancelledAt?: number | null;
+  cancelledBy?: string | null;
+  cancelReason?: string | null;
+  deliveryCompletedAt?: number | null;
+  inventoryDeducted?: boolean;
   notes: string;
   createdBy: string;
   createdAt: number;
@@ -637,6 +660,39 @@ export type DeliveryStatus =
 
 export type AssignmentMode = 'owner_self' | 'specific_rider' | 'auto_broadcast';
 
+export type DeliveryOutcome =
+  | 'completed'
+  | 'customer_refused_payment'
+  | 'customer_unavailable'
+  | 'delivery_unsuccessful';
+
+export type DeliveryCollectionOutcome =
+  | 'full'
+  | 'partial'
+  | 'none'
+  | 'already_paid'
+  | 'refused';
+
+export interface DeliveryCollectionRecord {
+  id: string; // Idempotent payment/collection ID
+  businessId: string;
+  deliveryId: string;
+  orderId: string | null;
+  customerId: string;
+  method: Exclude<PaymentMethod, 'credit'>;
+  amountMinor: number; // >= 0 minor units (0 allowed only for explicit zero-collection outcome)
+  reference?: string;
+  notes?: string;
+  outcome: DeliveryCollectionOutcome;
+  deliveryOutcome: DeliveryOutcome;
+  recordedBy: string;
+  recordedByName: string;
+  recordedAt: number;
+  verificationType: 'manual';
+  reconciledAt?: number | null;
+  reconciledSaleId?: string | null;
+}
+
 export interface Delivery {
   id: string;
   businessId: string;
@@ -645,6 +701,9 @@ export interface Delivery {
   customerName: string;
   customerPhone: string;
   orderId: string | null;
+  orderNumber?: string | null;
+  orderTotalMinor?: number | null;
+  orderAmountPaidMinor?: number | null;
   // Destination snapshot — NEVER mutated silently when customer permanent pin changes
   destinationSnapshot: CustomerLocationSnapshot | null;
   destinationLocked: boolean;
@@ -662,6 +721,21 @@ export interface Delivery {
   completionNotes: string;
   recipientConfirmationName: string;
   amountToCollectMinor: number;
+  // In-app GPS arrival metadata (non-sensitive operational coordinates of arrival confirmation)
+  arrivalRadiusMeters?: number | null;
+  gpsArrivalAt?: number | null;
+  gpsArrivalLat?: number | null;
+  gpsArrivalLng?: number | null;
+  gpsArrivalAccuracyMeters?: number | null;
+  gpsArrivalDistanceMeters?: number | null;
+  handoverConfirmedAt?: number | null;
+  deliveryOutcome?: DeliveryOutcome | null;
+  collectionOutcome?: DeliveryCollectionOutcome | null;
+  collectedTotalMinor?: number | null;
+  collectionPendingReconciliation?: boolean;
+  reconciledAt?: number | null;
+  reconciledSaleId?: string | null;
+  reconciliationError?: string | null;
   createdBy: string;
   createdAt: number;
   updatedAt: number;
@@ -737,6 +811,72 @@ export interface DispatchAuditEvent {
   timestamp: number;
 }
 
+export type NotificationCategory =
+  | 'new_orders'
+  | 'delivery_assignments'
+  | 'delivery_progress'
+  | 'arrival_alerts'
+  | 'payment_updates'
+  | 'reconciliation_updates'
+  | 'business_activity'
+  | 'low_stock_alerts';
+
+export type NotificationTargetScreen =
+  | 'home'
+  | 'customers'
+  | 'deliveries'
+  | 'delivery_detail'
+  | 'delivery_arrival'
+  | 'sales_orders'
+  | 'sales_sales'
+  | 'sales_inventory'
+  | 'sales_reports'
+  | 'account_notifications'
+  | 'account_team';
+
+export interface NotificationPreferences {
+  new_orders: boolean;
+  delivery_assignments: boolean;
+  delivery_progress: boolean;
+  arrival_alerts: boolean;
+  payment_updates: boolean;
+  reconciliation_updates: boolean;
+  business_activity: boolean;
+  low_stock_alerts: boolean;
+  soundEnabled: boolean;
+  vibrationEnabled: boolean;
+  updatedAt: number;
+}
+
+export interface DevicePushToken {
+  deviceId: string;
+  uid: string;
+  token: string;
+  platform: 'android' | 'web';
+  businessIds: string[];
+  appVersion?: string;
+  active: boolean;
+  createdAt: number;
+  updatedAt: number;
+  lastRefreshedAt: number;
+}
+
+export interface NotificationDeepLinkPayload {
+  id?: string;
+  dedupeKey?: string;
+  type: OperationalNotification['type'];
+  category?: NotificationCategory;
+  businessId: string;
+  deliveryId?: string;
+  orderId?: string;
+  saleId?: string;
+  productId?: string;
+  dispatchId?: string;
+  targetScreen?: NotificationTargetScreen;
+  title?: string;
+  body?: string;
+}
+
 export interface OperationalNotification {
   id: string;
   businessId: string;
@@ -745,15 +885,33 @@ export interface OperationalNotification {
     | 'delivery_request'
     | 'delivery_accepted'
     | 'delivery_assigned'
+    | 'delivery_reassigned'
+    | 'delivery_started'
+    | 'delivery_arrived'
+    | 'handover_completed'
+    | 'handover_failed'
     | 'dispatch_expired'
     | 'all_declined'
-    | 'delivery_reassigned'
+    | 'new_order'
+    | 'order_assigned'
+    | 'order_cancelled'
+    | 'order_refunded'
+    | 'payment_recorded'
+    | 'reconciliation_completed'
+    | 'reconciliation_attention'
+    | 'low_stock'
     | 'invitation'
     | 'status_change';
   title: string;
   body: string;
+  category?: NotificationCategory;
+  dedupeKey?: string;
+  targetScreen?: NotificationTargetScreen;
   deliveryId?: string;
   dispatchId?: string;
+  orderId?: string;
+  saleId?: string;
+  productId?: string;
   read: boolean;
   createdAt: number;
 }
@@ -769,6 +927,7 @@ export type SyncEntityType =
   | 'expenses'
   | 'csvImports'
   | 'deliveries'
+  | 'deliveryCollections'
   | 'businessProfile'
   | 'depotLocation'
   | 'assignmentHistory'
@@ -954,6 +1113,7 @@ export interface AppSettings {
   preferredWhatsAppApp?: WhatsAppAppPreference;
   posPreferencesByBusiness?: Record<string, PosPreferences>;
   soundAlertsEnabled: boolean;
+  notificationPreferences?: NotificationPreferences;
   localMigrationPromptedForBusinessIds: string[];
 }
 

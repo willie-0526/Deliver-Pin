@@ -49,3 +49,11 @@ export function multiplyMinor(unitPriceMinor: number, quantity: number): number 
   const scaledQty = Math.round(quantity * 1000);
   return Math.round((Math.round(unitPriceMinor) * scaledQty) / 1000);
 }
+
+export function computePaymentStatus(totalMinor: number, amountPaidMinor: number): 'paid' | 'partial' | 'unpaid' {
+  const safeTotal = Math.max(0, Math.round(totalMinor));
+  const safePaid = Math.max(0, Math.round(amountPaidMinor));
+  if (safeTotal > 0 && safePaid >= safeTotal) return 'paid';
+  if (safePaid > 0) return 'partial';
+  return 'unpaid';
+}

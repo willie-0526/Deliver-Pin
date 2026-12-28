@@ -23,6 +23,7 @@ import {
   appNavigationManager,
   type RouteId,
 } from '../../core/navigation/hierarchicalNavigation';
+import { computeFinancialReport } from '../../core/financials';
 import { localDb } from '../../core/localDb';
 import { formatMoney, multiplyMinor, toMinorUnits } from '../../core/money';
 import type {
@@ -92,6 +93,10 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     saveSale,
     saveOrder,
     saveDelivery,
+    convertOrderToSale,
+    recordOrderPayment,
+    recordSalePayment,
+    cancelOrder,
   } = useApp();
 
   const canUsePos = isOwner || permissions.canUsePos;
@@ -149,8 +154,12 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [repeatSourceOrder, setRepeatSourceOrder] = useState<Order | null>(null);
   const [paymentTarget, setPaymentTarget] = useState<
-    { kind: 'order'; record: Order } | { kind: 'sale'; record: Sale } | null
+    | { kind: 'order'; record: Order; mode?: 'payment' | 'refund' }
+    | { kind: 'sale'; record: Sale; mode?: 'payment' | 'refund' }
+    | null
   >(null);
+  const [actionMessage, setActionMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [convertingOrderId, setConvertingOrderId] = useState<string | null>(null);
 
   // Track exact per-sale local sync state honestly
   useEffect(() => {
@@ -186,58 +195,26 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     }
   }, [initialCustomerForOrder]);
 
-  // 4-card KPI calculation combining sales + standalone orders without double-counting linked orders
+  // Strictly separate completed Sales Revenue from unconverted Order Pipeline & Advances
   const kpis = useMemo(() => {
-    const linkedOrderSaleIds = new Set(orders.map((o) => o.saleId).filter(Boolean));
-    let totalSalesMinor = 0;
-    let collectedMinor = 0;
-    let mpesaMinor = 0;
-    let cashMinor = 0;
-
-    const addPaymentBreakdown = (
-      method: PaymentMethod,
-      amountPaidMinor: number,
-      history?: PaymentRecord[]
-    ) => {
-      if (history && history.length > 0) {
-        for (const p of history) {
-          if (p.method === 'mpesa') mpesaMinor += p.amountMinor;
-          if (p.method === 'cash') cashMinor += p.amountMinor;
-        }
-      } else if (amountPaidMinor > 0) {
-        if (method === 'mpesa') mpesaMinor += amountPaidMinor;
-        if (method === 'cash') cashMinor += amountPaidMinor;
-      }
-    };
-
-    for (const s of sales) {
-      totalSalesMinor += s.totalMinor;
-      collectedMinor += s.amountPaidMinor;
-      addPaymentBreakdown(s.paymentMethod, s.amountPaidMinor, s.paymentHistory);
-    }
-
-    for (const o of orders) {
-      if (o.status === 'cancelled') continue;
-      if (o.saleId && linkedOrderSaleIds.has(o.saleId)) continue;
-      totalSalesMinor += o.totalMinor;
-      const paid = getOrderAmountPaidMinor(o);
-      collectedMinor += paid;
-      if (o.paymentHistory && o.paymentHistory.length > 0) {
-        for (const p of o.paymentHistory) {
-          if (p.method === 'mpesa') mpesaMinor += p.amountMinor;
-          if (p.method === 'cash') cashMinor += p.amountMinor;
-        }
-      }
-    }
-
+    const report = computeFinancialReport({
+      sales,
+      expenses,
+      products,
+      orders,
+      range: { fromMs: null, toMs: null },
+    });
     return {
-      totalSalesMinor,
-      collectedMinor,
-      mpesaMinor,
-      cashMinor,
-      balanceMinor: Math.max(0, totalSalesMinor - collectedMinor),
+      totalSalesMinor: report.netSalesMinor,
+      collectedMinor: report.cashCollectedTotalMinor,
+      mpesaMinor: report.collectedMpesaMinor,
+      cashMinor: report.collectedCashMinor,
+      balanceMinor: report.receivablesMinor,
+      orderPipelineMinor: report.unconvertedOrderValueMinor,
+      orderAdvancesMinor: report.orderAdvancesCollectedMinor,
+      unconvertedOrderCount: report.unconvertedOrderCount,
     };
-  }, [sales, orders]);
+  }, [sales, orders, expenses, products]);
 
   // Context-aware offline search over already-loaded local data (no extra DB queries)
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -298,59 +275,68 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     setOrderModalOpen(true);
   };
 
+  const handleFulfillAndConvert = async (order: Order) => {
+    if (convertingOrderId) return;
+    setActionMessage(null);
+    setConvertingOrderId(order.id);
+    try {
+      const res = await convertOrderToSale(order.id, { markFulfilledNow: true, deductInventory: false });
+      setActionMessage({
+        kind: 'ok',
+        text: res.alreadyConverted
+          ? `${order.orderNumber} is already linked to Sale ${res.sale.saleNumber}.`
+          : `${order.orderNumber} fulfilled and converted to Sale ${res.sale.saleNumber}.`,
+      });
+    } catch (err) {
+      setActionMessage({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Unable to convert order to sale.',
+      });
+    } finally {
+      setConvertingOrderId(null);
+    }
+  };
+
+  const handleCancelOrder = async (order: Order) => {
+    setActionMessage(null);
+    try {
+      await cancelOrder(order.id, 'Cancelled from Sales & Orders');
+      setActionMessage({
+        kind: 'ok',
+        text: `${order.orderNumber} cancelled. Unpaid customer balance reversed.`,
+      });
+    } catch (err) {
+      setActionMessage({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Unable to cancel order.',
+      });
+    }
+  };
+
   const handleRecordPayment = async (payment: PaymentRecord) => {
     if (!paymentTarget) return;
-    const now = Date.now();
+    setActionMessage(null);
 
     if (paymentTarget.kind === 'order') {
       const order = paymentTarget.record;
-      const existingHistory = order.paymentHistory || [];
-      if (existingHistory.some((p) => p.id === payment.id)) return;
-      const prevPaid = getOrderAmountPaidMinor(order);
-      const nextPaid = Math.min(order.totalMinor, prevPaid + payment.amountMinor);
-      const nextStatus: PaymentStatus =
-        nextPaid >= order.totalMinor ? 'paid' : nextPaid > 0 ? 'partial' : 'unpaid';
-      const updatedOrder: Order = {
-        ...order,
-        amountPaidMinor: nextPaid,
-        paymentStatus: nextStatus,
-        paymentHistory: [...existingHistory, payment],
-        updatedAt: now,
-      };
-      await saveOrder(updatedOrder, -payment.amountMinor);
+      if (order.status === 'cancelled') {
+        throw new Error('Cannot record a payment on a cancelled order.');
+      }
+      if (order.saleId) {
+        throw new Error(`Order already converted to Sale ${order.saleNumber || order.saleId}. Record payment on the Sale.`);
+      }
+      await recordOrderPayment(order.id, payment);
+      setActionMessage({
+        kind: 'ok',
+        text: `${payment.type === 'refund' ? 'Refund' : 'Payment'} of ${formatMoney(payment.amountMinor)} saved on ${order.orderNumber}.`,
+      });
     } else {
       const sale = paymentTarget.record;
-      const existingHistory: PaymentRecord[] =
-        sale.paymentHistory && sale.paymentHistory.length > 0
-          ? sale.paymentHistory
-          : sale.amountPaidMinor > 0
-            ? [
-                {
-                  id: `init_${sale.id}`,
-                  method: sale.paymentMethod,
-                  amountMinor: sale.amountPaidMinor,
-                  reference: sale.mpesaReference,
-                  notes: 'Initial payment recorded with sale',
-                  recordedBy: sale.createdBy,
-                  recordedAt: sale.createdAt,
-                  verificationType: 'manual',
-                },
-              ]
-            : [];
-      if (existingHistory.some((p) => p.id === payment.id)) return;
-      const nextPaid = Math.min(sale.totalMinor, sale.amountPaidMinor + payment.amountMinor);
-      const nextStatus: PaymentStatus =
-        nextPaid >= sale.totalMinor ? 'paid' : nextPaid > 0 ? 'partial' : 'unpaid';
-      const updatedSale: Sale = {
-        ...sale,
-        amountPaidMinor: nextPaid,
-        paymentStatus: nextStatus,
-        paymentMethod: payment.method,
-        mpesaReference: payment.method === 'mpesa' && payment.reference ? payment.reference : sale.mpesaReference,
-        paymentHistory: [...existingHistory, payment],
-        updatedAt: now,
-      };
-      await saveSale(updatedSale, -payment.amountMinor);
+      await recordSalePayment(sale.id, payment);
+      setActionMessage({
+        kind: 'ok',
+        text: `${payment.type === 'refund' ? 'Refund' : 'Payment'} of ${formatMoney(payment.amountMinor)} saved on ${sale.saleNumber}.`,
+      });
     }
 
     setPaymentTarget(null);
@@ -480,33 +466,54 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
         }
       >
         <div className="space-y-4">
-        {/* 4-card KPI grid matching demonstrated workflow */}
+        {/* 4-card KPI grid strictly showing completed Sales Revenue (Order Pipeline shown separately) */}
+        {actionMessage && (
+          <div
+            className={`px-4 py-2.5 rounded-[20px] text-xs font-medium flex items-center justify-between gap-2 ${
+              actionMessage.kind === 'ok' ? 'dp-glass-verified text-[#0F766E]' : 'bg-red-50 border border-red-200 text-red-700'
+            }`}
+          >
+            <span>{actionMessage.text}</span>
+            <button type="button" onClick={() => setActionMessage(null)} className="font-semibold underline shrink-0">
+              Dismiss
+            </button>
+          </div>
+        )}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="rounded-[22px] dp-glass-prominent p-3.5">
-            <p className="text-[0.6875rem] font-medium text-slate-600">Total sales</p>
+            <p className="text-[0.6875rem] font-medium text-slate-600">Sales revenue</p>
             <p className="text-sm sm:text-base font-bold text-[#0A1C3F] tabular-nums mt-0.5 truncate">
               {formatMoney(kpis.totalSalesMinor)}
             </p>
-          </div>
-          <div className="rounded-[22px] dp-glass-prominent p-3.5">
-            <p className="text-[0.6875rem] font-medium text-slate-600">Collected</p>
-            <p className="text-sm sm:text-base font-bold text-[#0D9488] tabular-nums mt-0.5 truncate">
-              {formatMoney(kpis.collectedMinor)}
-            </p>
-            {kpis.balanceMinor > 0 && (
-              <p className="text-[0.625rem] text-amber-700 font-semibold tabular-nums mt-0.5 truncate">
-                Bal: {formatMoney(kpis.balanceMinor)}
+            {kpis.unconvertedOrderCount > 0 && (
+              <p className="text-[0.625rem] text-slate-500 tabular-nums mt-0.5 truncate">
+                Pipeline: {formatMoney(kpis.orderPipelineMinor)} ({kpis.unconvertedOrderCount})
               </p>
             )}
           </div>
           <div className="rounded-[22px] dp-glass-prominent p-3.5">
-            <p className="text-[0.6875rem] font-medium text-slate-600">M-Pesa</p>
+            <p className="text-[0.6875rem] font-medium text-slate-600">Collected (sales)</p>
+            <p className="text-sm sm:text-base font-bold text-[#0D9488] tabular-nums mt-0.5 truncate">
+              {formatMoney(kpis.collectedMinor)}
+            </p>
+            {kpis.balanceMinor > 0 ? (
+              <p className="text-[0.625rem] text-amber-700 font-semibold tabular-nums mt-0.5 truncate">
+                Bal: {formatMoney(kpis.balanceMinor)}
+              </p>
+            ) : kpis.orderAdvancesMinor > 0 ? (
+              <p className="text-[0.625rem] text-slate-500 tabular-nums mt-0.5 truncate">
+                Advances: {formatMoney(kpis.orderAdvancesMinor)}
+              </p>
+            ) : null}
+          </div>
+          <div className="rounded-[22px] dp-glass-prominent p-3.5">
+            <p className="text-[0.6875rem] font-medium text-slate-600">M-Pesa (sales)</p>
             <p className="text-sm sm:text-base font-bold text-[#0A1C3F] tabular-nums mt-0.5 truncate">
               {formatMoney(kpis.mpesaMinor)}
             </p>
           </div>
           <div className="rounded-[22px] dp-glass-prominent p-3.5">
-            <p className="text-[0.6875rem] font-medium text-slate-600">Cash</p>
+            <p className="text-[0.6875rem] font-medium text-slate-600">Cash (sales)</p>
             <p className="text-sm sm:text-base font-bold text-[#0A1C3F] tabular-nums mt-0.5 truncate">
               {formatMoney(kpis.cashMinor)}
             </p>
@@ -575,6 +582,16 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                           >
                             {payStatus}
                           </span>
+                          {o.saleId && (
+                            <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-mono font-semibold bg-teal-50 text-[#0F766E] border border-teal-200">
+                              Sale: {o.saleNumber || o.saleId.slice(-6)}
+                            </span>
+                          )}
+                          {o.status === 'cancelled' && (
+                            <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-bold bg-red-50 text-red-700 border border-red-200">
+                              Cancelled
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs text-slate-600 mt-0.5">
                           {itemCount} qty · {o.items.length} line(s) ·{' '}
@@ -595,7 +612,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                             Paid: {formatMoney(paidMinor)}
                           </p>
                         )}
-                        {balanceMinor > 0 && (
+                        {balanceMinor > 0 && o.status !== 'cancelled' && (
                           <p className="text-[0.6875rem] text-amber-700 font-semibold tabular-nums">
                             Bal: {formatMoney(balanceMinor)}
                           </p>
@@ -604,17 +621,28 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/60">
-                      {balanceMinor > 0 && permissions.canManageOrders && (
+                      {!o.saleId && o.status !== 'cancelled' && balanceMinor > 0 && permissions.canManageOrders && (
                         <button
                           type="button"
-                          onClick={() => setPaymentTarget({ kind: 'order', record: o })}
+                          onClick={() => setPaymentTarget({ kind: 'order', record: o, mode: 'payment' })}
                           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-sm border border-white/25"
                         >
                           <Banknote className="w-3.5 h-3.5" />
                           Record Payment
                         </button>
                       )}
-                      {permissions.canManageOrders && (
+                      {!o.saleId && o.status !== 'cancelled' && permissions.canManageOrders && permissions.canManageSales && (
+                        <button
+                          type="button"
+                          disabled={convertingOrderId === o.id}
+                          onClick={() => void handleFulfillAndConvert(o)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-orange-cta text-xs font-bold disabled:opacity-50"
+                        >
+                          <ShoppingBag className="w-3.5 h-3.5" />
+                          {convertingOrderId === o.id ? 'Converting...' : 'Fulfill & Convert'}
+                        </button>
+                      )}
+                      {!o.saleId && o.status !== 'cancelled' && permissions.canManageOrders && (
                         <button
                           type="button"
                           onClick={() => handleEditOrder(o)}
@@ -622,6 +650,19 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                         >
                           <Edit3 className="w-3 h-3" />
                           Edit
+                        </button>
+                      )}
+                      {o.saleId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubTab('sales');
+                            setSearchQuery(o.saleNumber || o.orderNumber);
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0F766E]"
+                        >
+                          <Receipt className="w-3 h-3" />
+                          View/Pay Sale
                         </button>
                       )}
                       {permissions.canManageOrders && (
@@ -632,6 +673,16 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                         >
                           <Copy className="w-3 h-3" />
                           Repeat
+                        </button>
+                      )}
+                      {!o.saleId && o.status !== 'cancelled' && permissions.canManageOrders && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelOrder(o)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-red-200/80 bg-red-50/75 text-red-700 text-xs font-semibold hover:bg-red-100/80"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Cancel
                         </button>
                       )}
                       {o.deliveryRequired && onNavigateToDeliveries && (
@@ -739,6 +790,11 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                             </span>
                           );
                         })()}
+                        {(s.source === 'order_conversion' || s.orderId) && (
+                          <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-mono font-semibold bg-teal-50 text-[#0F766E] border border-teal-200">
+                            {s.orderNumber || 'From Order'}
+                          </span>
+                        )}
                         {s.source === 'pos' && (
                           <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
                             POS
@@ -755,7 +811,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() => setReceiptSale(s)}
@@ -764,10 +820,19 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                           <Receipt className="w-3.5 h-3.5" />
                           Receipt
                         </button>
+                        {s.amountPaidMinor > 0 && permissions.canManageSales && (
+                          <button
+                            type="button"
+                            onClick={() => setPaymentTarget({ kind: 'sale', record: s, mode: 'refund' })}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-red-200/80 bg-red-50/75 text-red-700 text-xs font-semibold"
+                          >
+                            Refund
+                          </button>
+                        )}
                         {balanceMinor > 0 && permissions.canManageSales && (
                           <button
                             type="button"
-                            onClick={() => setPaymentTarget({ kind: 'sale', record: s })}
+                            onClick={() => setPaymentTarget({ kind: 'sale', record: s, mode: 'payment' })}
                             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-sm border border-white/25"
                           >
                             <Banknote className="w-3.5 h-3.5" />
@@ -920,14 +985,17 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
         }}
       />
 
-      {/* Manual Payment Recording Modal */}
+      {/* Manual Payment / Refund Recording Modal */}
       {paymentTarget && (
         <RecordPaymentModal
           open={Boolean(paymentTarget)}
+          mode={paymentTarget.mode || 'payment'}
           title={
-            paymentTarget.kind === 'order'
-              ? `Record Payment · ${paymentTarget.record.orderNumber}`
-              : `Record Payment · ${paymentTarget.record.saleNumber}`
+            paymentTarget.mode === 'refund'
+              ? `Record Refund · ${paymentTarget.kind === 'order' ? paymentTarget.record.orderNumber : paymentTarget.record.saleNumber}`
+              : paymentTarget.kind === 'order'
+                ? `Record Payment · ${paymentTarget.record.orderNumber}`
+                : `Record Payment · ${paymentTarget.record.saleNumber}`
           }
           customerName={paymentTarget.record.customerName || 'Walk-in customer'}
           totalMinor={paymentTarget.record.totalMinor}
@@ -1644,6 +1712,9 @@ const RecordSaleModal: React.FC<{
           <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Notes (optional)</label>
           <input type="text" value={notes} onChange={(e) => setNotes(e.target.value)} className="w-full h-10 px-4 rounded-full dp-glass-input text-sm" />
         </div>
+        <p className="text-[0.6875rem] text-slate-600 bg-sky-50 border border-sky-200 rounded-lg p-2.5">
+          Standard sales do not automatically adjust product stock. Use POS for automatic stock deduction.
+        </p>
       </form>
     </ModalSheet>
   );
@@ -1840,6 +1911,9 @@ const CreateOrderModal: React.FC<{
             customerName: customer.name,
             customerPhone: customer.phone,
             orderId,
+            orderNumber: order.orderNumber,
+            orderTotalMinor: totalMinor,
+            orderAmountPaidMinor: amountPaidMinor,
             // Immutable destination snapshot preserved even if customer permanent pin changes later
             destinationSnapshot:
               customer.hasPin && customer.latitude !== null && customer.longitude !== null
@@ -2070,9 +2144,10 @@ const CreateOrderModal: React.FC<{
   );
 };
 
-// --- Manual Payment Recording Modal ---
+// --- Manual Payment / Refund Recording Modal ---
 const RecordPaymentModal: React.FC<{
   open: boolean;
+  mode?: 'payment' | 'refund';
   title: string;
   customerName: string;
   totalMinor: number;
@@ -2081,15 +2156,17 @@ const RecordPaymentModal: React.FC<{
   recordedBy: string;
   onClose: () => void;
   onSubmit: (payment: PaymentRecord) => Promise<void>;
-}> = ({ open, title, customerName, totalMinor, alreadyPaidMinor, history, recordedBy, onClose, onSubmit }) => {
+}> = ({ open, mode = 'payment', title, customerName, totalMinor, alreadyPaidMinor, history, recordedBy, onClose, onSubmit }) => {
+  const isRefund = mode === 'refund';
   const remainingMinor = Math.max(0, totalMinor - alreadyPaidMinor);
+  const maxAllowedMinor = isRefund ? Math.max(0, alreadyPaidMinor) : remainingMinor;
   const [method, setMethod] = useState<PaymentMethod>('mpesa');
-  const [amountInput, setAmountInput] = useState(remainingMinor > 0 ? String(remainingMinor / 100) : '');
+  const [amountInput, setAmountInput] = useState(maxAllowedMinor > 0 ? String(maxAllowedMinor / 100) : '');
   const [reference, setReference] = useState('');
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [paymentId] = useState(() => generateId('pay'));
+  const [paymentId] = useState(() => generateId(isRefund ? 'ref' : 'pay'));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2097,12 +2174,16 @@ const RecordPaymentModal: React.FC<{
     setError(null);
     const rawAmount = Number(amountInput);
     if (!amountInput.trim() || !Number.isFinite(rawAmount) || rawAmount <= 0) {
-      setError('Enter a payment amount greater than 0.');
+      setError(`Enter a ${isRefund ? 'refund' : 'payment'} amount greater than 0.`);
       return;
     }
     const amountMinor = toMinorUnits(amountInput);
-    if (amountMinor > remainingMinor) {
-      setError(`Amount cannot exceed the remaining balance (${formatMoney(remainingMinor)}).`);
+    if (amountMinor > maxAllowedMinor) {
+      setError(
+        isRefund
+          ? `Refund cannot exceed the amount already paid (${formatMoney(maxAllowedMinor)}).`
+          : `Amount cannot exceed the remaining balance (${formatMoney(maxAllowedMinor)}).`
+      );
       return;
     }
 
@@ -2110,6 +2191,7 @@ const RecordPaymentModal: React.FC<{
     try {
       await onSubmit({
         id: paymentId,
+        type: isRefund ? 'refund' : 'payment',
         method,
         amountMinor,
         reference: clampString(reference, 60) || undefined,
@@ -2119,7 +2201,7 @@ const RecordPaymentModal: React.FC<{
         verificationType: 'manual',
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to record payment.');
+      setError(err instanceof Error ? err.message : `Unable to record ${isRefund ? 'refund' : 'payment'}.`);
     } finally {
       setSaving(false);
     }
@@ -2144,10 +2226,14 @@ const RecordPaymentModal: React.FC<{
           <button
             type="submit"
             form="record-payment-form"
-            disabled={saving || remainingMinor <= 0}
-            className="min-h-[42px] px-5 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-sm border border-white/25 disabled:opacity-50"
+            disabled={saving || maxAllowedMinor <= 0}
+            className={`min-h-[42px] px-5 rounded-full text-white text-xs font-bold shadow-sm border border-white/25 disabled:opacity-50 ${
+              isRefund
+                ? 'bg-gradient-to-b from-red-500 to-red-600'
+                : 'bg-gradient-to-b from-[#14B8A6] to-[#0D9488]'
+            }`}
           >
-            {saving ? 'Saving...' : 'Save Payment Record'}
+            {saving ? 'Saving...' : isRefund ? 'Save Refund Record' : 'Save Payment Record'}
           </button>
         </div>
       }
@@ -2163,8 +2249,8 @@ const RecordPaymentModal: React.FC<{
             <p className="text-xs font-bold text-[#0D9488] tabular-nums">{formatMoney(alreadyPaidMinor)}</p>
           </div>
           <div>
-            <p className="text-[0.625rem] text-slate-500">Balance</p>
-            <p className="text-xs font-bold text-amber-700 tabular-nums">{formatMoney(remainingMinor)}</p>
+            <p className="text-[0.625rem] text-slate-500">{isRefund ? 'Refundable' : 'Balance'}</p>
+            <p className="text-xs font-bold text-amber-700 tabular-nums">{formatMoney(maxAllowedMinor)}</p>
           </div>
         </div>
 
@@ -2175,9 +2261,11 @@ const RecordPaymentModal: React.FC<{
         )}
 
         <div>
-          <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Payment method</label>
+          <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">
+            {isRefund ? 'Refund method' : 'Payment method'}
+          </label>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {(['mpesa', 'cash', 'bank_transfer', 'credit'] as PaymentMethod[]).map((m) => (
+            {(['mpesa', 'cash', 'bank_transfer', 'other'] as PaymentMethod[]).map((m) => (
               <button
                 key={m}
                 type="button"
@@ -2195,13 +2283,13 @@ const RecordPaymentModal: React.FC<{
         <div>
           <div className="flex items-center justify-between mb-1">
             <label className="text-xs font-semibold text-[#0A1C3F]">Amount (KES) *</label>
-            {remainingMinor > 0 && (
+            {maxAllowedMinor > 0 && (
               <button
                 type="button"
-                onClick={() => setAmountInput(String(remainingMinor / 100))}
+                onClick={() => setAmountInput(String(maxAllowedMinor / 100))}
                 className="text-[0.6875rem] font-semibold text-[#FF6B00] hover:underline"
               >
-                Full balance
+                {isRefund ? 'Full refund' : 'Full balance'}
               </button>
             )}
           </div>
@@ -2230,12 +2318,14 @@ const RecordPaymentModal: React.FC<{
         </div>
 
         <div>
-          <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Notes (optional)</label>
+          <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">
+            {isRefund ? 'Refund reason / notes' : 'Notes (optional)'}
+          </label>
           <input
             type="text"
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            placeholder="Who paid or additional details"
+            placeholder={isRefund ? 'Why this amount was refunded' : 'Who paid or additional details'}
             className="w-full h-10 px-4 rounded-full dp-glass-input text-sm"
           />
         </div>
@@ -2252,6 +2342,7 @@ const RecordPaymentModal: React.FC<{
                 <div key={p.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs bg-white">
                   <div className="min-w-0">
                     <p className="font-semibold text-[#0A1C3F]">
+                      {p.type === 'refund' ? 'Refund · ' : ''}
                       {PAYMENT_METHOD_LABEL[p.method]}
                       {p.reference ? ` · ${p.reference}` : ''}
                     </p>
@@ -2259,8 +2350,12 @@ const RecordPaymentModal: React.FC<{
                       {new Date(p.recordedAt).toLocaleString()} · Manual record
                     </p>
                   </div>
-                  <span className="font-bold text-[#0D9488] tabular-nums shrink-0">
-                    {formatMoney(p.amountMinor)}
+                  <span
+                    className={`font-bold tabular-nums shrink-0 ${
+                      p.type === 'refund' ? 'text-red-700' : 'text-[#0D9488]'
+                    }`}
+                  >
+                    {p.type === 'refund' ? `−${formatMoney(p.amountMinor)}` : formatMoney(p.amountMinor)}
                   </span>
                 </div>
               ))}

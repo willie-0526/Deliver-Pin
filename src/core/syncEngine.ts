@@ -30,6 +30,7 @@ const DEPENDENCY_PRIORITY: Record<SyncEntityType, number> = {
   deliveries: 12,
   assignmentHistory: 13,
   communicationLogs: 14,
+  deliveryCollections: 15,
 };
 
 /**
@@ -43,6 +44,7 @@ export const IMMUTABLE_COLLECTIONS: ReadonlySet<SyncEntityType> = new Set<SyncEn
   'inventoryMovements',
   'csvImports',
   'assignmentHistory',
+  'deliveryCollections',
 ]);
 
 /**
@@ -174,6 +176,8 @@ export function getFirestorePath(item: Pick<SyncQueueItem, 'businessId' | 'entit
       return `businesses/${item.businessId}/csvImports/${item.entityId}`;
     case 'deliveries':
       return `businesses/${item.businessId}/deliveries/${item.entityId}`;
+    case 'deliveryCollections':
+      return `businesses/${item.businessId}/deliveryCollections/${item.entityId}`;
     case 'businessProfile':
       return `businesses/${item.businessId}/settings/profile`;
     case 'depotLocation':

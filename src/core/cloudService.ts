@@ -29,16 +29,29 @@ import {
   type BusinessProfile,
   type Delivery,
   type DeliveryAssignmentHistory,
+  type DeliveryCollectionOutcome,
+  type DeliveryCollectionRecord,
   type DeliveryDispatch,
+  type DeliveryOutcome,
   type DispatchAuditEvent,
+  type InventoryMovement,
   type InvitationAuditEvent,
   type InvitationPreview,
   type OperationalNotification,
+  type Order,
+  type Product,
   type RiderAvailability,
   type RiderAvailabilityState,
+  type Sale,
   type StaffPermissions,
   type UserProfile,
 } from './types';
+import {
+  applyPaymentRecordIdempotent,
+  buildConvertedSaleFromOrder,
+  deliveryCollectionToPaymentRecord,
+  getDeterministicSaleIdForOrder,
+} from './orderConversion';
 import {
   formatInviteRoleLabel,
   generateInviteCodePair,
@@ -1636,12 +1649,19 @@ export async function updateRiderDeliveryProgress(
     throw new Error('You are offline. Updating delivery status requires an active connection for server confirmation.');
   }
   const now = Date.now();
+  // Prevent duplicate start events if delivery is already in_progress
+  if (nextStatus === 'in_progress' && delivery.status === 'in_progress' && delivery.startedAt) {
+    return delivery;
+  }
+  if (delivery.status === 'completed' || delivery.status === 'cancelled') {
+    throw new Error(`Delivery ${delivery.deliveryNumber} is already ${delivery.status}.`);
+  }
   const updated: Delivery = {
     ...delivery,
     status: nextStatus,
-    acceptedAt: nextStatus === 'accepted' ? now : delivery.acceptedAt,
-    startedAt: nextStatus === 'in_progress' ? now : delivery.startedAt,
-    completedAt: nextStatus === 'completed' ? now : delivery.completedAt,
+    acceptedAt: nextStatus === 'accepted' ? (delivery.acceptedAt || now) : delivery.acceptedAt,
+    startedAt: nextStatus === 'in_progress' ? (delivery.startedAt || now) : delivery.startedAt,
+    completedAt: nextStatus === 'completed' ? (delivery.completedAt || now) : delivery.completedAt,
     completionNotes: notes !== undefined ? clampString(notes, LIMITS.NOTES_MAX) : delivery.completionNotes,
     recipientConfirmationName:
       recipientConfirmationName !== undefined
@@ -1691,3 +1711,483 @@ export async function updateRiderDeliveryProgress(
     throw error;
   }
 }
+
+export async function saveDeliveryGpsArrival(
+  delivery: Delivery,
+  arrival: {
+    arrivedAt: number;
+    latitude: number;
+    longitude: number;
+    accuracyMeters: number | null;
+    distanceMeters: number;
+    radiusMeters: number;
+  }
+): Promise<Delivery> {
+  // Idempotent: never overwrite first confirmed arrival timestamp
+  if (delivery.gpsArrivalAt) return delivery;
+  if (delivery.status === 'completed' || delivery.status === 'cancelled') return delivery;
+
+  const now = Date.now();
+  const updated: Delivery = {
+    ...delivery,
+    arrivalRadiusMeters: arrival.radiusMeters,
+    gpsArrivalAt: arrival.arrivedAt,
+    gpsArrivalLat: arrival.latitude,
+    gpsArrivalLng: arrival.longitude,
+    gpsArrivalAccuracyMeters: arrival.accuracyMeters,
+    gpsArrivalDistanceMeters: arrival.distanceMeters,
+    updatedAt: now,
+    version: (delivery.version || 1) + 1,
+  };
+
+  if (!navigator.onLine) {
+    return updated;
+  }
+
+  try {
+    await updateDoc(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), {
+      arrivalRadiusMeters: arrival.radiusMeters,
+      gpsArrivalAt: arrival.arrivedAt,
+      gpsArrivalLat: arrival.latitude,
+      gpsArrivalLng: arrival.longitude,
+      gpsArrivalAccuracyMeters: arrival.accuracyMeters,
+      gpsArrivalDistanceMeters: arrival.distanceMeters,
+      updatedAt: now,
+      version: updated.version,
+    });
+  } catch {
+    // Non-fatal; arrival state remains preserved locally on device
+  }
+  return updated;
+}
+
+/**
+ * Submits a rider's handover confirmation & append-only delivery collection records.
+ * STRICT SECURITY BOUNDARY: Never writes to /orders, /sales, or /customers!
+ * Sets collectionPendingReconciliation = true so Owner/Staff reconciles into Order/Sale/Customer balance.
+ */
+export async function submitRiderDeliveryCompletionWithCollection(input: {
+  delivery: Delivery;
+  actor: { uid: string; name: string };
+  deliveryOutcome: DeliveryOutcome;
+  collectionOutcome: DeliveryCollectionOutcome;
+  collections: DeliveryCollectionRecord[];
+  recipientConfirmationName: string;
+  completionNotes: string;
+  handoverConfirmedAt: number;
+}): Promise<{ updatedDelivery: Delivery; synced: boolean }> {
+  const { delivery, actor, deliveryOutcome, collectionOutcome, collections } = input;
+  if (delivery.assignedToUid !== actor.uid) {
+    throw new Error('You can only complete or record collections for deliveries assigned to you.');
+  }
+  if (delivery.status === 'completed' || delivery.status === 'cancelled') {
+    throw new Error(`Delivery ${delivery.deliveryNumber} is already ${delivery.status}.`);
+  }
+
+  const now = Date.now();
+  const isCompleted = deliveryOutcome === 'completed';
+  const collectedTotalMinor = collections.reduce(
+    (sum, c) => sum + (Number.isFinite(c.amountMinor) && c.amountMinor > 0 ? Math.round(c.amountMinor) : 0),
+    0
+  );
+
+  const updatedDelivery: Delivery = {
+    ...delivery,
+    status: isCompleted ? 'completed' : 'cancelled',
+    completedAt: isCompleted ? now : delivery.completedAt,
+    handoverConfirmedAt: input.handoverConfirmedAt,
+    deliveryOutcome,
+    collectionOutcome,
+    collectedTotalMinor,
+    collectionPendingReconciliation: Boolean(delivery.orderId) && (isCompleted || collectedTotalMinor > 0),
+    recipientConfirmationName: clampString(input.recipientConfirmationName, LIMITS.NAME_MAX),
+    completionNotes: clampString(input.completionNotes, LIMITS.NOTES_MAX),
+    updatedAt: now,
+    version: (delivery.version || 1) + 1,
+  };
+
+  if (!navigator.onLine) {
+    return { updatedDelivery, synced: false };
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), {
+      status: updatedDelivery.status,
+      completedAt: updatedDelivery.completedAt,
+      handoverConfirmedAt: updatedDelivery.handoverConfirmedAt,
+      deliveryOutcome: updatedDelivery.deliveryOutcome,
+      collectionOutcome: updatedDelivery.collectionOutcome,
+      collectedTotalMinor: updatedDelivery.collectedTotalMinor,
+      collectionPendingReconciliation: updatedDelivery.collectionPendingReconciliation,
+      recipientConfirmationName: updatedDelivery.recipientConfirmationName,
+      completionNotes: updatedDelivery.completionNotes,
+      updatedAt: now,
+      version: updatedDelivery.version,
+    });
+
+    for (const col of collections) {
+      batch.set(doc(db, `businesses/${delivery.businessId}/deliveryCollections`, col.id), {
+        ...col,
+        businessId: delivery.businessId,
+        deliveryId: delivery.id,
+        orderId: delivery.orderId,
+        customerId: delivery.customerId,
+        recordedBy: actor.uid,
+        recordedByName: actor.name,
+        verificationType: 'manual',
+      });
+    }
+
+    if (delivery.assignedToRole === 'rider' && delivery.assignedToUid) {
+      batch.set(
+        doc(db, `businesses/${delivery.businessId}/riderAvailability`, delivery.assignedToUid),
+        { activeDeliveryId: null, state: 'available', updatedAt: now },
+        { merge: true }
+      );
+    }
+
+    const history: DeliveryAssignmentHistory = {
+      id: generateId('ah'),
+      businessId: delivery.businessId,
+      deliveryId: delivery.id,
+      action: isCompleted ? 'completed' : 'cancelled',
+      mode: delivery.assignmentMode,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      assigneeUid: delivery.assignedToUid,
+      assigneeName: delivery.assignedToName,
+      reason:
+        clampString(
+          `${deliveryOutcome.replace(/_/g, ' ')} · ${collectionOutcome.replace(/_/g, ' ')}${input.completionNotes ? ` — ${input.completionNotes}` : ''}`,
+          200
+        ) || 'Delivery handover recorded.',
+      timestamp: now,
+    };
+    batch.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
+    await batch.commit();
+    return { updatedDelivery, synced: true };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('permission') || msg.includes('PERMISSION_DENIED')) {
+      handleFirestoreError(error, OperationType.WRITE, `businesses/${delivery.businessId}/deliveries/${delivery.id}`);
+      throw error;
+    }
+    return { updatedDelivery, synced: false };
+  }
+}
+
+export async function fetchDeliveryCollectionsForBusiness(
+  businessId: string
+): Promise<DeliveryCollectionRecord[]> {
+  const snap = await getDocs(collection(db, `businesses/${businessId}/deliveryCollections`));
+  return snap.docs.map((d) => d.data() as DeliveryCollectionRecord);
+}
+
+/**
+ * Atomic Owner/Staff transaction that synchronizes a completed delivery + its append-only
+ * deliveryCollections into its linked Order, converts the fulfilled Order into a SINGLE Sale,
+ * adjusts Customer balance ONLY for newly applied payments (never for conversion!),
+ * and optionally deducts inventory idempotently.
+ */
+export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
+  businessId: string;
+  delivery: Delivery;
+  collections: DeliveryCollectionRecord[];
+  actor: { uid: string; name: string };
+  deductInventory?: boolean;
+  products?: Product[];
+  existingMovements?: InventoryMovement[];
+}): Promise<{
+  order: Order;
+  sale: Sale;
+  delivery: Delivery;
+  customerBalanceDeltaMinor: number;
+  inventoryMovements: InventoryMovement[];
+  updatedProducts: Product[];
+  alreadyConverted: boolean;
+}> {
+  if (!input.delivery.orderId) {
+    throw new Error('This delivery is not linked to an order.');
+  }
+  const orderId = input.delivery.orderId;
+  const { businessId, delivery, actor } = input;
+  const orderRef = doc(db, `businesses/${businessId}/orders`, orderId);
+  const delRef = doc(db, `businesses/${businessId}/deliveries`, delivery.id);
+  const saleId = getDeterministicSaleIdForOrder(orderId);
+  const saleRef = doc(db, `businesses/${businessId}/sales`, saleId);
+  const custRef = doc(db, `businesses/${businessId}/customers`, delivery.customerId);
+
+  return runTransaction(db, async (tx) => {
+    const [orderSnap, delSnap, saleSnap, custSnap] = await Promise.all([
+      tx.get(orderRef),
+      tx.get(delRef),
+      tx.get(saleRef),
+      tx.get(custRef),
+    ]);
+
+    if (!orderSnap.exists()) {
+      throw new Error(`Linked order ${orderId} was not found.`);
+    }
+    const serverOrder = orderSnap.data() as Order;
+    const serverDel = delSnap.exists() ? (delSnap.data() as Delivery) : delivery;
+    const existingSale = saleSnap.exists() ? (saleSnap.data() as Sale) : null;
+    const now = Date.now();
+
+    // 1. Apply any unapplied delivery collection payments idempotently
+    let workingPayments = [...(existingSale?.paymentHistory || serverOrder.paymentHistory || [])];
+    let workingPaid = existingSale?.amountPaidMinor ?? serverOrder.amountPaidMinor ?? 0;
+    let totalCustomerBalanceDelta = 0;
+
+    for (const col of input.collections) {
+      if (col.amountMinor <= 0) continue;
+      const paymentRecord = deliveryCollectionToPaymentRecord(col, existingSale?.id || saleId);
+      const res = applyPaymentRecordIdempotent({
+        totalMinor: serverOrder.totalMinor,
+        existingPayments: workingPayments,
+        existingAmountPaidMinor: workingPaid,
+        record: paymentRecord,
+      });
+      workingPayments = res.paymentHistory;
+      workingPaid = res.amountPaidMinor;
+      totalCustomerBalanceDelta += res.customerBalanceDeltaMinor;
+    }
+
+    const orderWithPayments: Order = {
+      ...serverOrder,
+      paymentHistory: workingPayments,
+      amountPaidMinor: workingPaid,
+      deliveryCompletedAt: serverDel.completedAt || now,
+    };
+
+    // 2. Convert fulfilled order -> single Sale (idempotent!)
+    const conversion = buildConvertedSaleFromOrder({
+      order: orderWithPayments,
+      existingSale,
+      delivery: serverDel,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      products: input.products,
+      existingMovements: input.existingMovements,
+      deductInventory: input.deductInventory,
+      markFulfilledNow: serverDel.status === 'completed',
+      nowMs: now,
+    });
+
+    // If sale already existed, make sure any newly applied delivery collection payments are synced onto it
+    const finalSale: Sale = conversion.alreadyConverted
+      ? {
+          ...conversion.sale,
+          paymentHistory: workingPayments,
+          amountPaidMinor: workingPaid,
+          paymentStatus: conversion.order.paymentStatus || conversion.sale.paymentStatus,
+          updatedAt: totalCustomerBalanceDelta !== 0 ? now : conversion.sale.updatedAt,
+          version: totalCustomerBalanceDelta !== 0 ? (conversion.sale.version || 1) + 1 : conversion.sale.version,
+        }
+      : conversion.sale;
+
+    const finalOrder: Order = {
+      ...conversion.order,
+      paymentHistory: workingPayments,
+      amountPaidMinor: workingPaid,
+      updatedAt: now,
+    };
+
+    const finalDelivery: Delivery = {
+      ...serverDel,
+      orderNumber: finalOrder.orderNumber,
+      orderTotalMinor: finalOrder.totalMinor,
+      orderAmountPaidMinor: workingPaid,
+      amountToCollectMinor: Math.max(0, finalOrder.totalMinor - workingPaid),
+      collectionPendingReconciliation: false,
+      reconciledAt: now,
+      reconciledSaleId: finalSale.id,
+      reconciliationError: null,
+      updatedAt: now,
+      version: (serverDel.version || 1) + 1,
+    };
+
+    // 3. Persist writes atomically
+    tx.set(orderRef, finalOrder, { merge: true });
+    tx.set(saleRef, finalSale, { merge: true });
+    tx.set(delRef, finalDelivery, { merge: true });
+
+    if (totalCustomerBalanceDelta !== 0 && custSnap.exists()) {
+      const cust = custSnap.data() as { outstandingBalanceMinor: number; version?: number };
+      tx.update(custRef, {
+        outstandingBalanceMinor: Math.max(0, (cust.outstandingBalanceMinor || 0) + totalCustomerBalanceDelta),
+        updatedAt: now,
+        version: (cust.version || 1) + 1,
+      });
+    }
+
+    for (const mv of conversion.inventoryMovements) {
+      tx.set(doc(db, `businesses/${businessId}/inventoryMovements`, mv.id), mv);
+    }
+    for (const prod of conversion.updatedProducts) {
+      tx.set(doc(db, `businesses/${businessId}/products`, prod.id), prod, { merge: true });
+    }
+
+    return {
+      order: finalOrder,
+      sale: finalSale,
+      delivery: finalDelivery,
+      customerBalanceDeltaMinor: totalCustomerBalanceDelta,
+      inventoryMovements: conversion.inventoryMovements,
+      updatedProducts: conversion.updatedProducts,
+      alreadyConverted: conversion.alreadyConverted,
+    };
+  });
+}
+
+// --- Push Notification Device Tokens, Preferences & Event Emission ---
+
+export async function registerDevicePushToken(
+  uid: string,
+  input: {
+    deviceId: string;
+    token: string;
+    platform: 'android' | 'web';
+    businessIds: string[];
+    appVersion?: string;
+  }
+): Promise<void> {
+  if (!uid || !input.deviceId || !input.token || input.token.trim().length < 10) return;
+  const now = Date.now();
+  const ref = doc(db, `users/${uid}/devices`, input.deviceId);
+  const safeBizIds = Array.from(new Set(input.businessIds.filter(Boolean))).slice(0, 50);
+  try {
+    await setDoc(
+      ref,
+      {
+        deviceId: input.deviceId,
+        uid,
+        token: input.token.trim().slice(0, 4096),
+        platform: input.platform,
+        businessIds: safeBizIds,
+        appVersion: (input.appVersion || '3.0.0').slice(0, 32),
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+        lastRefreshedAt: now,
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    // Non-fatal: push registration must never break core offline/cloud workflow
+    console.warn('Push token registration skipped:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function deactivateDevicePushToken(
+  uid: string,
+  deviceId: string
+): Promise<void> {
+  if (!uid || !deviceId) return;
+  const ref = doc(db, `users/${uid}/devices`, deviceId);
+  try {
+    await updateDoc(ref, {
+      active: false,
+      updatedAt: Date.now(),
+    });
+  } catch {
+    // Non-fatal if document does not exist or device is offline
+  }
+}
+
+export async function saveUserNotificationPreferences(
+  uid: string,
+  prefs: {
+    new_orders: boolean;
+    delivery_assignments: boolean;
+    delivery_progress: boolean;
+    arrival_alerts: boolean;
+    payment_updates: boolean;
+    reconciliation_updates: boolean;
+    business_activity: boolean;
+    low_stock_alerts: boolean;
+    soundEnabled: boolean;
+    vibrationEnabled: boolean;
+    updatedAt: number;
+  }
+): Promise<void> {
+  if (!uid) return;
+  const ref = doc(db, `users/${uid}/preferences`, 'notifications');
+  try {
+    await setDoc(
+      ref,
+      {
+        new_orders: prefs.new_orders !== false,
+        delivery_assignments: prefs.delivery_assignments !== false,
+        delivery_progress: prefs.delivery_progress !== false,
+        arrival_alerts: prefs.arrival_alerts !== false,
+        payment_updates: prefs.payment_updates !== false,
+        reconciliation_updates: prefs.reconciliation_updates !== false,
+        business_activity: prefs.business_activity !== false,
+        low_stock_alerts: prefs.low_stock_alerts !== false,
+        soundEnabled: prefs.soundEnabled !== false,
+        vibrationEnabled: prefs.vibrationEnabled !== false,
+        updatedAt: prefs.updatedAt || Date.now(),
+      },
+      { merge: true }
+    );
+  } catch {
+    // Non-fatal: local preferences stay authoritative when offline
+  }
+}
+
+export async function emitBusinessNotificationEvent(input: {
+  businessId: string;
+  actorUid: string;
+  type: OperationalNotification['type'];
+  title: string;
+  body: string;
+  dedupeKey?: string;
+  targetUids?: string[];
+  assignedToUid?: string | null;
+  previousAssignedToUid?: string | null;
+  deliveryId?: string;
+  dispatchId?: string;
+  orderId?: string;
+  saleId?: string;
+  productId?: string;
+  entityRef?: string;
+  targetScreen?: OperationalNotification['targetScreen'];
+}): Promise<void> {
+  if (!input.businessId || !input.actorUid) return;
+  const now = Date.now();
+  const safeEventId = (input.dedupeKey || generateId('nev'))
+    .replace(/[^A-Za-z0-9_-]/g, '_')
+    .slice(0, 120);
+  const ref = doc(db, `businesses/${input.businessId}/notificationEvents`, safeEventId);
+  try {
+    await setDoc(ref, {
+      id: safeEventId,
+      businessId: input.businessId,
+      actorUid: input.actorUid,
+      type: input.type,
+      dedupeKey: input.dedupeKey || safeEventId,
+      title: clampString(input.title, 120),
+      body: clampString(input.body, 300),
+      ...(input.targetUids && input.targetUids.length > 0
+        ? { targetUids: input.targetUids.slice(0, 100) }
+        : {}),
+      ...(input.assignedToUid !== undefined ? { assignedToUid: input.assignedToUid } : {}),
+      ...(input.previousAssignedToUid !== undefined
+        ? { previousAssignedToUid: input.previousAssignedToUid }
+        : {}),
+      ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}),
+      ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
+      ...(input.orderId ? { orderId: input.orderId } : {}),
+      ...(input.saleId ? { saleId: input.saleId } : {}),
+      ...(input.productId ? { productId: input.productId } : {}),
+      ...(input.entityRef ? { entityRef: clampString(input.entityRef, 40) } : {}),
+      ...(input.targetScreen ? { targetScreen: input.targetScreen } : {}),
+      createdAt: now,
+    });
+  } catch {
+    // Non-fatal: operational records must succeed even when push event emission is deferred/offline
+  }
+}
+
+

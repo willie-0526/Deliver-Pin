@@ -21,6 +21,13 @@ interface MapViewProps {
   interactive?: boolean;
   showRecenterButton?: boolean;
   devicePosition?: { latitude: number; longitude: number } | null;
+  deviceAccuracyMeters?: number | null;
+  geofenceCircle?: {
+    latitude: number;
+    longitude: number;
+    radiusMeters: number;
+    variant?: 'default' | 'approaching' | 'arrived' | 'weak';
+  } | null;
   onMarkerClick?: (id: string) => void;
   className?: string;
 }
@@ -92,6 +99,8 @@ export const MapView: React.FC<MapViewProps> = ({
   heightClass = 'h-72',
   interactive = true,
   devicePosition,
+  deviceAccuracyMeters,
+  geofenceCircle,
   onMarkerClick,
   className = '',
 }) => {
@@ -213,7 +222,36 @@ export const MapView: React.FC<MapViewProps> = ({
       boundsPoints.push([m.latitude, m.longitude]);
     }
 
+    if (geofenceCircle && Number.isFinite(geofenceCircle.latitude) && Number.isFinite(geofenceCircle.longitude) && geofenceCircle.radiusMeters > 0) {
+      const colors =
+        geofenceCircle.variant === 'arrived'
+          ? { stroke: '#0D9488', fill: '#14B8A6' }
+          : geofenceCircle.variant === 'approaching'
+            ? { stroke: '#FF6B00', fill: '#FF6B00' }
+            : geofenceCircle.variant === 'weak'
+              ? { stroke: '#D97706', fill: '#F59E0B' }
+              : { stroke: '#0A1C3F', fill: '#0A1C3F' };
+      L.circle([geofenceCircle.latitude, geofenceCircle.longitude], {
+        radius: geofenceCircle.radiusMeters,
+        color: colors.stroke,
+        weight: 2,
+        dashArray: geofenceCircle.variant === 'arrived' ? undefined : '6 5',
+        fillColor: colors.fill,
+        fillOpacity: 0.14,
+      }).addTo(group);
+      boundsPoints.push([geofenceCircle.latitude, geofenceCircle.longitude]);
+    }
+
     if (devicePosition && Number.isFinite(devicePosition.latitude)) {
+      if (typeof deviceAccuracyMeters === 'number' && Number.isFinite(deviceAccuracyMeters) && deviceAccuracyMeters > 0) {
+        L.circle([devicePosition.latitude, devicePosition.longitude], {
+          radius: Math.min(deviceAccuracyMeters, 500),
+          color: '#2563EB',
+          weight: 1,
+          fillColor: '#3B82F6',
+          fillOpacity: 0.12,
+        }).addTo(group);
+      }
       L.marker([devicePosition.latitude, devicePosition.longitude], {
         icon: createMarkerIcon({
           id: 'device_self',
@@ -234,7 +272,7 @@ export const MapView: React.FC<MapViewProps> = ({
         map.fitBounds(L.latLngBounds(boundsPoints), { padding: [36, 36], maxZoom: 16 });
       }
     }
-  }, [markers, devicePosition, draggablePin, routeGeometry]);
+  }, [markers, devicePosition, deviceAccuracyMeters, geofenceCircle, draggablePin, routeGeometry]);
 
   // Update draggable pin
   useEffect(() => {

@@ -13,6 +13,7 @@ import {
   type CustomerLocationHistory,
   type Delivery,
   type DeliveryAssignmentHistory,
+  type DeliveryCollectionRecord,
   type DeliveryCommunicationLog,
   type DepotLocation,
   type Expense,
@@ -149,10 +150,15 @@ interface DeliverPinDB extends DBSchema {
     value: SupportReport;
     indexes: { 'by-created': number };
   };
+  deliveryCollections: {
+    key: string;
+    value: DeliveryCollectionRecord;
+    indexes: { 'by-business': string; 'by-delivery': string; 'by-order': string };
+  };
 }
 
 const DB_NAME = 'deliverpin_local_v3';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 
 let dbPromise: Promise<IDBPDatabase<DeliverPinDB>> | null = null;
 
@@ -285,6 +291,13 @@ function getDb(): Promise<IDBPDatabase<DeliverPinDB>> {
         if (!db.objectStoreNames.contains('supportReports')) {
           const store = db.createObjectStore('supportReports', { keyPath: 'id' });
           store.createIndex('by-created', 'createdAt');
+        }
+        // --- v5 Store: Append-only Delivery Collection Records ---
+        if (!db.objectStoreNames.contains('deliveryCollections')) {
+          const store = db.createObjectStore('deliveryCollections', { keyPath: 'id' });
+          store.createIndex('by-business', 'businessId');
+          store.createIndex('by-delivery', 'deliveryId');
+          store.createIndex('by-order', 'orderId');
         }
       },
     });
@@ -1005,6 +1018,97 @@ export const localDb = {
   async putSupportReport(report: SupportReport): Promise<void> {
     const db = await getDb();
     await db.put('supportReports', report);
+  },
+
+  // --- Delivery Collections (append-only rider handover payment submissions) ---
+  async listDeliveryCollections(businessId: string): Promise<DeliveryCollectionRecord[]> {
+    const db = await getDb();
+    const rows = await db.getAllFromIndex('deliveryCollections', 'by-business', businessId);
+    return rows.sort((a, b) => b.recordedAt - a.recordedAt);
+  },
+  async listDeliveryCollectionsByDelivery(deliveryId: string): Promise<DeliveryCollectionRecord[]> {
+    const db = await getDb();
+    const rows = await db.getAllFromIndex('deliveryCollections', 'by-delivery', deliveryId);
+    return rows.sort((a, b) => a.recordedAt - b.recordedAt);
+  },
+  async putDeliveryCollectionsBatch(rows: DeliveryCollectionRecord[]): Promise<void> {
+    if (rows.length === 0) return;
+    const db = await getDb();
+    const tx = db.transaction('deliveryCollections', 'readwrite');
+    for (const r of rows) await tx.objectStore('deliveryCollections').put(r);
+    await tx.done;
+  },
+  /**
+   * Atomically converts a fulfilled order into a single Sale record, optionally updating
+   * delivery reconciliation state, inventory movements/products, and customer balance
+   * (ONLY for newly applied payments — never double-adding debt on conversion!).
+   */
+  async convertOrderToSaleLocalAtomic(input: {
+    order: Order;
+    sale: Sale;
+    delivery?: Delivery | null;
+    collectionsToMarkReconciled?: DeliveryCollectionRecord[];
+    customerBalanceDeltaMinor?: number;
+    movements?: InventoryMovement[];
+    updatedProducts?: Product[];
+  }): Promise<Customer | undefined> {
+    const db = await getDb();
+    const tx = db.transaction(
+      ['orders', 'sales', 'deliveries', 'deliveryCollections', 'customers', 'inventoryMovements', 'products'],
+      'readwrite'
+    );
+    await tx.objectStore('orders').put(input.order);
+    await tx.objectStore('sales').put(input.sale);
+    if (input.delivery) {
+      await tx.objectStore('deliveries').put(input.delivery);
+    }
+    if (input.collectionsToMarkReconciled && input.collectionsToMarkReconciled.length > 0) {
+      for (const col of input.collectionsToMarkReconciled) {
+        await tx.objectStore('deliveryCollections').put(col);
+      }
+    }
+    if (input.movements && input.movements.length > 0) {
+      for (const mv of input.movements) {
+        await tx.objectStore('inventoryMovements').put(mv);
+      }
+    }
+    if (input.updatedProducts && input.updatedProducts.length > 0) {
+      for (const prod of input.updatedProducts) {
+        await tx.objectStore('products').put(prod);
+      }
+    }
+    let updatedCustomer: Customer | undefined;
+    const delta = input.customerBalanceDeltaMinor || 0;
+    if (input.order.customerId && delta !== 0) {
+      const existing = await tx.objectStore('customers').get(input.order.customerId);
+      if (existing) {
+        updatedCustomer = {
+          ...existing,
+          outstandingBalanceMinor: Math.max(0, existing.outstandingBalanceMinor + delta),
+          updatedAt: Date.now(),
+          version: (existing.version || 1) + 1,
+        };
+        await tx.objectStore('customers').put(updatedCustomer);
+      }
+    }
+    await tx.done;
+    return updatedCustomer;
+  },
+  /**
+   * Atomically persists rider delivery completion + append-only deliveryCollections locally
+   * so offline submissions are never lost and remain ready to sync.
+   */
+  async putDeliveryWithCollectionsAtomic(
+    delivery: Delivery,
+    collections: DeliveryCollectionRecord[]
+  ): Promise<void> {
+    const db = await getDb();
+    const tx = db.transaction(['deliveries', 'deliveryCollections'], 'readwrite');
+    await tx.objectStore('deliveries').put(delivery);
+    for (const col of collections) {
+      await tx.objectStore('deliveryCollections').put(col);
+    }
+    await tx.done;
   },
 
   // --- Offline Database Storage Report ---

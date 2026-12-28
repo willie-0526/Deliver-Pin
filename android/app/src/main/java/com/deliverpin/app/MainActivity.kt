@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.os.Build
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -87,6 +88,9 @@ class MainActivity : AppCompatActivity() {
     private var pendingInviteTokenForJs: String? = null
     private var inviteDispatchInFlight = false
     private var inviteDispatchSeq = 0L
+    private var pendingNotificationPayloadForJs: String? = null
+    private var notificationDispatchInFlight = false
+    private var notificationDispatchSeq = 0L
 
     // Real connectivity tracking (replaces unconditional synthetic 'online' on resume)
     private var connectivityManager: ConnectivityManager? = null
@@ -135,6 +139,7 @@ class MainActivity : AppCompatActivity() {
         private const val BACK_FALLBACK_PRESS_THRESHOLD = 3
         private const val NATIVE_SPLASH_MAX_WAIT_MS = 1500L
         private const val STATE_PENDING_INVITE_TOKEN = "dp_pending_invite_token"
+        private const val STATE_PENDING_NOTIF_PAYLOAD = "dp_pending_notif_payload"
         private val DELIVERPIN_NAVY = Color.parseColor("#0A1C3F")
     }
 
@@ -160,6 +165,22 @@ class MainActivity : AppCompatActivity() {
                 "Camera permission is required to take a photo. You can enable it in Settings or choose a photo from your gallery.",
                 Toast.LENGTH_LONG
             ).show()
+        }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val state = if (granted) "granted" else DeliverPinNotificationHelper.getPermissionState(this)
+        if (!webViewDestroyed) {
+            try {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('deliverpin:notification-permission', { detail: { state: '$state' } }));",
+                    null
+                )
+            } catch (_: Exception) {
+                // Ignore if WebView is tearing down
+            }
         }
     }
 
@@ -310,14 +331,22 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 // External communication & navigation links
-                if (scheme == "tel" || scheme == "sms" ||
+                if (scheme == "tel" || scheme == "sms" || scheme == "geo" ||
                     url.host == "wa.me" || url.host == "api.whatsapp.com" ||
-                    url.host == "www.google.com" || url.host == "maps.google.com"
+                    url.host == "www.google.com" || url.host == "maps.google.com" ||
+                    url.host == "www.openstreetmap.org"
                 ) {
                     return try {
-                        startActivity(Intent(Intent.ACTION_VIEW, url))
+                        startActivity(Intent(Intent.ACTION_VIEW, url).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        })
                         true
                     } catch (_: Exception) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "No maps or communication app found to open this link.",
+                            Toast.LENGTH_SHORT
+                        ).show()
                         true
                     }
                 }
@@ -334,9 +363,12 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                // Retry queued invite only if JS has already signalled readiness
+                // Retry queued invite or notification only if JS has already signalled readiness
                 if (pendingInviteTokenForJs != null && webAppReadyForEvents) {
                     dispatchPendingInviteToWebApp()
+                }
+                if (pendingNotificationPayloadForJs != null && webAppReadyForEvents) {
+                    dispatchPendingNotificationToWebApp()
                 }
             }
 
@@ -448,8 +480,10 @@ class MainActivity : AppCompatActivity() {
 
         registerRealNetworkCallback()
         scheduleBackgroundSync()
+        DeliverPinNotificationHelper.createChannels(this)
 
         if (savedInstanceState == null) {
+            extractNotificationPayload(intent)?.let { pendingNotificationPayloadForJs = it }
             val inviteToken = extractInviteToken(intent?.data)
             val startUrl = if (inviteToken != null) {
                 "https://appassets.androidplatform.net/assets/public/index.html?invite_token=${Uri.encode(inviteToken)}"
@@ -461,6 +495,10 @@ class MainActivity : AppCompatActivity() {
             val savedInvite = savedInstanceState.getString(STATE_PENDING_INVITE_TOKEN)
             if (savedInvite != null && inviteTokenRegex.matches(savedInvite)) {
                 pendingInviteTokenForJs = savedInvite
+            }
+            val savedNotif = savedInstanceState.getString(STATE_PENDING_NOTIF_PAYLOAD)
+            if (!savedNotif.isNullOrBlank()) {
+                pendingNotificationPayloadForJs = savedNotif
             }
             webView.restoreState(savedInstanceState)
         }
@@ -597,6 +635,54 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelInFlightNotificationDispatch() {
+        notificationDispatchSeq++
+        notificationDispatchInFlight = false
+    }
+
+    private fun extractNotificationPayload(intent: Intent?): String? {
+        val raw = intent?.getStringExtra(DeliverPinNotificationHelper.EXTRA_NOTIFICATION_PAYLOAD)
+            ?: return null
+        return try {
+            val parsed = JSONObject(raw)
+            val businessId = parsed.optString("businessId", "")
+            val type = parsed.optString("type", "")
+            if (businessId.isNotBlank() && type.isNotBlank()) parsed.toString() else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun deliverNotificationPayloadToWebApp(payloadJson: String) {
+        pendingNotificationPayloadForJs = payloadJson
+        if (webAppReadyForEvents) {
+            dispatchPendingNotificationToWebApp()
+        }
+    }
+
+    private fun dispatchPendingNotificationToWebApp() {
+        val payloadJson = pendingNotificationPayloadForJs ?: return
+        if (!webAppReadyForEvents || webViewDestroyed || notificationDispatchInFlight) return
+        val seq = ++notificationDispatchSeq
+        notificationDispatchInFlight = true
+        val quoted = JSONObject.quote(payloadJson)
+        val js = "(function(){ try { if (typeof window.__deliverPinOpenNotification === 'function') { return window.__deliverPinOpenNotification($quoted) === true ? 'delivered' : 'deferred'; } return 'missing'; } catch (e) { return 'error'; } })()"
+        try {
+            webView.evaluateJavascript(js) { rawResult ->
+                mainHandler.post {
+                    if (seq != notificationDispatchSeq) return@post
+                    notificationDispatchInFlight = false
+                    val status = rawResult?.trim()?.trim('"') ?: "error"
+                    if (status == "delivered" && pendingNotificationPayloadForJs == payloadJson) {
+                        pendingNotificationPayloadForJs = null
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            notificationDispatchInFlight = false
+        }
+    }
+
     private fun isNetworkCurrentlyAvailable(): Boolean {
         return try {
             val cm = connectivityManager ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
@@ -689,6 +775,41 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun openMapsNavigation(url: String): Boolean {
+            return try {
+                val parsed = Uri.parse(url.trim())
+                val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+                val host = parsed.host?.lowercase(Locale.ROOT)
+                val allowedMapsHosts = setOf("www.google.com", "maps.google.com", "www.openstreetmap.org")
+                val isAllowedHttps = scheme == "https" && host in allowedMapsHosts
+                val isAllowedGeo = scheme == "geo"
+                if (!isAllowedHttps && !isAllowedGeo) return false
+
+                // Prefer Google Maps directly when opening a Google Maps HTTPS URL, else let Android resolve
+                if (isAllowedHttps && (host == "www.google.com" || host == "maps.google.com")) {
+                    try {
+                        val mapsIntent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                            setPackage("com.google.android.apps.maps")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(mapsIntent)
+                        return true
+                    } catch (_: Exception) {
+                        // Fall through to generic browser/maps handler if Google Maps app is not installed
+                    }
+                }
+
+                val fallbackIntent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(fallbackIntent)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
         fun exitApp() {
             runOnUiThread { moveTaskToBack(true) }
         }
@@ -699,6 +820,9 @@ class MainActivity : AppCompatActivity() {
                 webAppReadyForEvents = true
                 if (pendingInviteTokenForJs != null) {
                     dispatchPendingInviteToWebApp()
+                }
+                if (pendingNotificationPayloadForJs != null) {
+                    dispatchPendingNotificationToWebApp()
                 }
                 pendingNetworkEventWhilePaused?.let { pending ->
                     if (activityResumed && !webViewDestroyed) {
@@ -711,6 +835,74 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun getNotificationPermissionState(): String {
+            return DeliverPinNotificationHelper.getPermissionState(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun requestNotificationPermission(): String {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                return DeliverPinNotificationHelper.getPermissionState(this@MainActivity)
+            }
+            val current = DeliverPinNotificationHelper.getPermissionState(this@MainActivity)
+            if (current == "granted") return "granted"
+            runOnUiThread {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            return "prompt"
+        }
+
+        @JavascriptInterface
+        fun openNotificationSettings(): Boolean {
+            return DeliverPinNotificationHelper.openAppNotificationSettings(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun getFcmToken(): String {
+            return DeliverPinNotificationHelper.getSavedFcmToken(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun syncNotificationPreferences(json: String) {
+            DeliverPinNotificationHelper.savePreferencesJson(this@MainActivity, json)
+        }
+
+        @JavascriptInterface
+        fun showLocalNotification(json: String): Boolean {
+            return try {
+                val obj = JSONObject(json)
+                val channelId = obj.optString("channelId", DeliverPinNotificationHelper.CHANNEL_ARRIVAL_ALERTS)
+                val title = obj.optString("title", "DeliverPin Update")
+                val body = obj.optString("body", "Open DeliverPin to view details.")
+                val publicTitle = obj.optString("publicTitle", "DeliverPin Update")
+                val publicBody = obj.optString("publicBody", "Open DeliverPin to view details.")
+                val dedupeKey = obj.optString("id", "")
+                val soundEnabled = if (obj.has("soundEnabled")) obj.optBoolean("soundEnabled", true) else null
+                val vibrationEnabled = if (obj.has("vibrationEnabled")) obj.optBoolean("vibrationEnabled", true) else null
+                val payloadJson = obj.optJSONObject("payload")?.toString() ?: ""
+                DeliverPinNotificationHelper.showNotification(
+                    context = this@MainActivity,
+                    channelId = channelId,
+                    title = title,
+                    body = body,
+                    publicTitle = publicTitle,
+                    publicBody = publicBody,
+                    dedupeKey = dedupeKey,
+                    payloadJson = payloadJson,
+                    soundEnabledOverride = soundEnabled,
+                    vibrationEnabledOverride = vibrationEnabled,
+                )
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun clearPendingTokenOnLogout() {
+            pendingNotificationPayloadForJs = null
         }
     }
 
@@ -882,6 +1074,9 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        extractNotificationPayload(intent)?.let { payload ->
+            deliverNotificationPayloadToWebApp(payload)
+        }
         val inviteToken = extractInviteToken(intent.data)
         if (inviteToken != null) {
             // Forward invite token into mounted SPA without reloading the WebView or replaying splash
@@ -979,6 +1174,9 @@ class MainActivity : AppCompatActivity() {
         if (pendingInviteTokenForJs != null) {
             outState.putString(STATE_PENDING_INVITE_TOKEN, pendingInviteTokenForJs)
         }
+        if (pendingNotificationPayloadForJs != null) {
+            outState.putString(STATE_PENDING_NOTIF_PAYLOAD, pendingNotificationPayloadForJs)
+        }
         if (!webViewDestroyed) {
             try {
                 webView.saveState(outState)
@@ -1019,9 +1217,12 @@ class MainActivity : AppCompatActivity() {
                 // Ignore if WebView is tearing down
             }
         }
-        // Retry any unacknowledged invite token once resumed and ready
+        // Retry any unacknowledged invite token or notification payload once resumed and ready
         if (webAppReadyForEvents && !webViewDestroyed && pendingInviteTokenForJs != null) {
             dispatchPendingInviteToWebApp()
+        }
+        if (webAppReadyForEvents && !webViewDestroyed && pendingNotificationPayloadForJs != null) {
+            dispatchPendingNotificationToWebApp()
         }
         // Only signal connectivity restoration if actual network availability transitioned offline -> online
         val nowAvailable = isNetworkCurrentlyAvailable()
@@ -1050,6 +1251,7 @@ class MainActivity : AppCompatActivity() {
         webViewDestroyed = true
         cancelInFlightBackDispatch(resetFallbackCount = true)
         cancelInFlightInviteDispatch()
+        cancelInFlightNotificationDispatch()
         unregisterRealNetworkCallback()
         cancelFileChooser()
         super.onDestroy()

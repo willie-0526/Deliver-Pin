@@ -6,6 +6,12 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Apply Google Services only when google-services.json has been downloaded from Firebase Console
+// so builds never break before Firebase Android FCM config is supplied.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 // Release signing credentials are loaded strictly from untracked keystore.properties
 // or CI environment variables — never hardcoded in source control.
 val keystorePropertiesFile = rootProject.file("keystore.properties")
@@ -130,6 +136,9 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     // Google Play Services location for offline-capable GPS hardware access
     implementation("com.google.android.gms:play-services-location:21.3.0")
+    // Firebase Cloud Messaging for native Android push notifications (activated once google-services.json exists)
+    implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
+    implementation("com.google.firebase:firebase-messaging-ktx")
 
     // Note: Capacitor native bridge project is linked automatically when `npx cap sync android` runs.
     // implementation(project(":capacitor-android"))

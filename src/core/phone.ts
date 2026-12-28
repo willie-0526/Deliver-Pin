@@ -58,6 +58,93 @@ export function buildNavigationHref(lat: number, lng: number, app: 'google_maps'
   return `https://www.google.com/maps/dir/?api=1&destination=${lat.toFixed(6)},${lng.toFixed(6)}`;
 }
 
+export interface OpenMapsNavigationResult {
+  launched: boolean;
+  method: 'android_native' | 'anchor_link' | 'failed';
+  url: string;
+  error?: string;
+}
+
+/**
+ * Safely validates coordinates and opens external turn-by-turn navigation using
+ * the immutable delivery destination snapshot coordinates.
+ */
+export function openGoogleMapsNavigation(
+  lat: unknown,
+  lng: unknown,
+  app: 'google_maps' | 'osm' = 'google_maps'
+): OpenMapsNavigationResult {
+  if (
+    typeof lat !== 'number' ||
+    typeof lng !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    return {
+      launched: false,
+      method: 'failed',
+      url: '',
+      error: 'Delivery destination coordinates are missing or invalid.',
+    };
+  }
+
+  const url = buildNavigationHref(lat, lng, app);
+  const host = getDeliverPinHost();
+  if (host?.openMapsNavigation) {
+    try {
+      const ok = Boolean(host.openMapsNavigation(url));
+      if (ok) {
+        return { launched: true, method: 'android_native', url };
+      }
+      return {
+        launched: false,
+        method: 'failed',
+        url,
+        error: 'Could not launch a maps app on this device. Use the Open Navigation button below to retry.',
+      };
+    } catch {
+      return {
+        launched: false,
+        method: 'failed',
+        url,
+        error: 'Failed to launch Google Maps. Use the Open Navigation link below.',
+      };
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      return { launched: true, method: 'anchor_link', url };
+    } catch {
+      return {
+        launched: false,
+        method: 'failed',
+        url,
+        error: 'Unable to open navigation automatically. Tap Open Google Maps to launch manually.',
+      };
+    }
+  }
+
+  return {
+    launched: false,
+    method: 'failed',
+    url,
+    error: 'External navigation is unavailable in this environment.',
+  };
+}
+
 /**
  * Builds a multi-stop Google Maps directions URL starting from the saved Business Depot.
  * Google Maps supports up to 9 waypoints + 1 final destination (10 stops per leg).
@@ -201,6 +288,7 @@ export function buildDeliveryAssignmentMessage(opts: DeliveryAssignmentMessageOp
 export interface DeliverPinHostBridge {
   isPackageInstalled?: (pkg: string) => boolean;
   openWhatsApp?: (url: string, pkg: string) => boolean;
+  openMapsNavigation?: (url: string) => boolean;
   exitApp?: () => void;
 }
 

@@ -142,6 +142,26 @@
       },
       "required": ["id", "businessId", "customerId", "status"]
     },
+    "DeliveryCollection": {
+      "title": "DeliveryCollection",
+      "description": "Append-only rider-captured payment collection awaiting staff/owner reconciliation into order/sale ledgers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "deliveryId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "method": { "type": "string", "enum": ["cash", "mpesa", "bank_transfer", "other"] },
+        "amountMinor": { "type": "number" },
+        "reference": { "type": "string", "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 160 },
+        "recordedAt": { "type": "number" },
+        "verificationType": { "type": "string", "enum": ["manual"] }
+      },
+      "required": ["id", "businessId", "deliveryId", "method", "amountMinor", "recordedBy", "recordedAt", "verificationType"]
+    },
     "DeliveryDispatch": {
       "title": "DeliveryDispatch",
       "description": "Simultaneous broadcast dispatch record supporting atomic first-accept winning.",
@@ -259,6 +279,10 @@
       "schema": { "$ref": "#/entities/Delivery" },
       "description": "Deliveries with immutable destination snapshots."
     },
+    "/businesses/{businessId}/deliveryCollections/{collectionId}": {
+      "schema": { "$ref": "#/entities/DeliveryCollection" },
+      "description": "Append-only rider payment collection records scoped to assigned deliveries."
+    },
     "/businesses/{businessId}/dispatches/{dispatchId}": {
       "schema": { "$ref": "#/entities/DeliveryDispatch" },
       "description": "Active and historical simultaneous dispatch records."
@@ -278,6 +302,18 @@
     "/supportReports/{reportId}": {
       "schema": { "$ref": "#/entities/SupportReport" },
       "description": "Restricted problem reports readable only by creator (no public list)."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "description": "Owner-only FCM device push token registrations for multi-device notification delivery."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "description": "Owner-only notification category, sound, and vibration preferences."
+    },
+    "/businesses/{businessId}/notificationEvents/{eventId}": {
+      "description": "Append-only operational events processed server-side by Cloud Functions to send redacted push alerts."
+    },
+    "/notificationDeliveries/{deliveryId}": {
+      "description": "Server-only transactional idempotency ledger preventing duplicate push delivery."
     }
   }
 }

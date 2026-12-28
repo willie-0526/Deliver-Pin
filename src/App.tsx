@@ -26,6 +26,12 @@ import type { Customer, InvitationPreview } from './core/types';
 import { HomePinHereView } from './modules/business/HomePinHereView';
 import { PinHereModal } from './modules/business/PinHereModal';
 import { extractInviteTokenFromLocation, getPendingInviteToken, isValidInviteTokenFormat, savePendingInviteToken } from './core/invitations';
+import {
+  consumePendingNotificationPayload,
+  parseNotificationPayload,
+  resolveNotificationRoute,
+  savePendingNotificationPayload,
+} from './core/notifications';
 import { markStartup } from './core/startupMetrics';
 import { BusinessOnboardingView } from './modules/onboarding/BusinessOnboardingView';
 import { InvitationAcceptView } from './modules/onboarding/InvitationAcceptView';
@@ -159,6 +165,8 @@ const AppShell: React.FC = () => {
     navSnapshot,
     customers,
     activeBusiness,
+    memberships,
+    selectBusiness,
     syncHealth,
     notifications,
     markNotificationRead,
@@ -199,10 +207,20 @@ const AppShell: React.FC = () => {
     }
   });
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
+  const [notifDeliveryTargetId, setNotifDeliveryTargetId] = useState<string | null>(null);
+  const [notifArrivalTargetId, setNotifArrivalTargetId] = useState<string | null>(null);
   const posRecoveryActiveRef = useRef<boolean>(Boolean(posRecoveryState?.active));
   const posLockActiveRef = useRef<boolean>(posLockActive);
+  const bootStateRef = useRef(bootState);
+  const membershipsRef = useRef(memberships);
+  const activeBusinessIdRef = useRef<string | null>(activeBusiness?.id ?? null);
+  const selectBusinessRef = useRef(selectBusiness);
   posRecoveryActiveRef.current = Boolean(posRecoveryState?.active);
   posLockActiveRef.current = posLockActive;
+  bootStateRef.current = bootState;
+  membershipsRef.current = memberships;
+  activeBusinessIdRef.current = activeBusiness?.id ?? null;
+  selectBusinessRef.current = selectBusiness;
 
   // Derive selectedCustomer strictly from the active workspace's isolated 'customers' stack
   const selectedCustomer = useMemo(() => {
@@ -277,7 +295,65 @@ const AppShell: React.FC = () => {
     const w = window as unknown as {
       __deliverPinHandleBack?: () => 'handled' | 'confirm_exit' | 'exit';
       __deliverPinAcceptInvite?: (rawToken: string) => boolean;
+      __deliverPinOpenNotification?: (rawJson: string) => boolean;
       DeliverPinHost?: { notifyAppReady?: () => void };
+    };
+
+    const routeNotificationPayload = (raw: unknown): boolean => {
+      const payload = parseNotificationPayload(raw);
+      if (!payload) return false;
+      // Never bypass mandatory POS Google recovery or unauthenticated state
+      if (
+        posRecoveryActiveRef.current ||
+        bootStateRef.current === 'initializing' ||
+        bootStateRef.current === 'membership_verification' ||
+        bootStateRef.current === 'unauthenticated'
+      ) {
+        savePendingNotificationPayload(payload);
+        return true;
+      }
+
+      const resolved = resolveNotificationRoute(payload, {
+        isAuthenticated: bootStateRef.current === 'authenticated',
+        memberships: membershipsRef.current,
+        activeBusinessId: activeBusinessIdRef.current,
+      });
+      if (!resolved.allowed || !resolved.targetBusinessId || !resolved.section) {
+        return true; // Acknowledge & safely ignore unauthorized / cross-business payloads
+      }
+
+      const navigateNow = () => {
+        if (resolved.subRoute === 'delivery_arrival' && resolved.entityId) {
+          setNotifArrivalTargetId(resolved.entityId);
+          setNotifDeliveryTargetId(resolved.entityId);
+        } else if (resolved.subRoute === 'delivery_detail' && resolved.entityId) {
+          setNotifDeliveryTargetId(resolved.entityId);
+        }
+        if (resolved.section) {
+          appNavigationManager.switchSection(resolved.section);
+        }
+        if (resolved.subRoute === 'sales:orders') {
+          appNavigationManager.pushRoute('sales:orders', { entityId: resolved.entityId });
+        } else if (resolved.subRoute === 'sales:sales') {
+          appNavigationManager.pushRoute('sales:sales', { entityId: resolved.entityId });
+        } else if (resolved.subRoute === 'sales:inventory') {
+          appNavigationManager.pushRoute('sales:inventory', { entityId: resolved.entityId });
+        } else if (resolved.subRoute === 'sales:reports') {
+          appNavigationManager.pushRoute('sales:reports');
+        } else if (resolved.subRoute === 'account:settings:notifications') {
+          appNavigationManager.pushRoute('account:settings:notifications');
+        } else if (resolved.subRoute === 'account:team') {
+          appNavigationManager.pushRoute('account:team');
+        }
+        setNotifOpen(false);
+      };
+
+      if (resolved.targetBusinessId !== activeBusinessIdRef.current) {
+        void selectBusinessRef.current(resolved.targetBusinessId).then(navigateNow);
+      } else {
+        navigateNow();
+      }
+      return true;
     };
 
     const acceptInviteToken = (rawToken: unknown): boolean => {
@@ -308,6 +384,7 @@ const AppShell: React.FC = () => {
     };
 
     w.__deliverPinAcceptInvite = acceptInviteToken;
+    w.__deliverPinOpenNotification = routeNotificationPayload;
 
     const onInviteEvent = (e: Event) => {
       const token = (e as CustomEvent<{ token?: string }>).detail?.token;
@@ -320,8 +397,22 @@ const AppShell: React.FC = () => {
       appNavigationManager.setBlockedGuard(null);
       delete w.__deliverPinHandleBack;
       delete w.__deliverPinAcceptInvite;
+      delete w.__deliverPinOpenNotification;
     };
   }, []);
+
+  // Flush any notification tap queued while signed out or during mandatory POS recovery
+  useEffect(() => {
+    if (bootState !== 'authenticated' || posRecoveryState?.active) return;
+    const queued = consumePendingNotificationPayload();
+    if (!queued) return;
+    const handler = (window as unknown as {
+      __deliverPinOpenNotification?: (raw: string) => boolean;
+    }).__deliverPinOpenNotification;
+    if (typeof handler === 'function') {
+      handler(JSON.stringify(queued));
+    }
+  }, [bootState, posRecoveryState?.active, memberships.length]);
 
   // Surface any invite token queued during mandatory POS Google recovery once recovery clears
   const prevRecoveryActiveRef = useRef<boolean>(Boolean(posRecoveryState?.active));
@@ -462,7 +553,16 @@ const AppShell: React.FC = () => {
     }
 
     if (isRider) {
-      return <RiderDeliveriesView />;
+      return (
+        <RiderDeliveriesView
+          initialDeliveryId={notifDeliveryTargetId}
+          openArrivalForDeliveryId={notifArrivalTargetId}
+          onClearNotificationTarget={() => {
+            setNotifDeliveryTargetId(null);
+            setNotifArrivalTargetId(null);
+          }}
+        />
+      );
     }
 
     switch (activeTab) {
@@ -505,6 +605,11 @@ const AppShell: React.FC = () => {
           <DeliveriesAndRouteView
             initialSubTab={deliveriesInitialSubTab}
             onClearInitialSubTab={() => setDeliveriesInitialSubTab(undefined)}
+            initialDeliveryId={notifDeliveryTargetId}
+            onClearNotificationTarget={() => {
+              setNotifDeliveryTargetId(null);
+              setNotifArrivalTargetId(null);
+            }}
             onSelectCustomer={handleOpenCustomer}
             onOpenDepotSetup={() => {
               setActiveTab('account');
@@ -820,7 +925,28 @@ const AppShell: React.FC = () => {
               <button
                 key={n.id}
                 type="button"
-                onClick={() => void markNotificationRead(n.id)}
+                onClick={() => {
+                  void markNotificationRead(n.id);
+                  const handler = (window as unknown as {
+                    __deliverPinOpenNotification?: (raw: string) => boolean;
+                  }).__deliverPinOpenNotification;
+                  if (typeof handler === 'function') {
+                    handler(
+                      JSON.stringify({
+                        id: n.id,
+                        type: n.type,
+                        category: n.category,
+                        businessId: n.businessId,
+                        deliveryId: n.deliveryId,
+                        dispatchId: n.dispatchId,
+                        orderId: n.orderId,
+                        saleId: n.saleId,
+                        productId: n.productId,
+                        targetScreen: n.targetScreen,
+                      })
+                    );
+                  }
+                }}
                 className={`w-full text-left py-3 px-2 rounded-lg transition-colors ${
                   n.read ? 'opacity-70' : 'bg-orange-50/40'
                 }`}

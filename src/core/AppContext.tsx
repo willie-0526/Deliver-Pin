@@ -23,15 +23,34 @@ import {
   acceptInvitationAtomic,
   completeRiderOnboarding,
   createBusinessWithOwner,
+  deactivateDevicePushToken,
+  emitBusinessNotificationEvent,
   expireDispatchIfOpen,
   fetchBusiness,
   fetchPendingInvitationsForEmail,
   fetchUserMemberships,
+  reconcileDeliveryToOrderAndSaleAtomic,
+  registerDevicePushToken,
   rejectInvitation,
+  saveUserNotificationPreferences,
   sendRiderHeartbeat,
+  submitRiderDeliveryCompletionWithCollection,
   updateRiderAvailabilityState,
   upsertUserProfile,
 } from './cloudService';
+import {
+  clearNativeTokenOnLogout,
+  getNativeFcmToken,
+  getOrCreatePushDeviceId,
+  normalizeNotificationPreferences,
+  syncNotificationPreferencesToHost,
+} from './notifications';
+import {
+  applyPaymentRecordIdempotent,
+  buildConvertedSaleFromOrder,
+  computeCustomerBalanceDeltaForOrderCancel,
+  deliveryCollectionToPaymentRecord,
+} from './orderConversion';
 import { auth, db, googleProvider, handleFirestoreError, OperationType, testConnection } from './firebase';
 import { localDb } from './localDb';
 import {
@@ -72,14 +91,18 @@ import {
   type CustomerLocationHistory,
   type CustomerLocationPhoto,
   type Delivery,
+  type DeliveryCollectionOutcome,
+  type DeliveryCollectionRecord,
   type DeliveryCommunicationLog,
   type DeliveryDispatch,
+  type DeliveryOutcome,
   type DepotLocation,
   type Expense,
   type InventoryMovement,
   type OfflineDatabaseStatus,
   type OperationalNotification,
   type Order,
+  type PaymentRecord,
   type Product,
   type RiderAvailability,
   type RiderAvailabilityState,
@@ -164,6 +187,7 @@ interface AppContextValue {
   expenses: Expense[];
   csvImports: CsvImportRecord[];
   deliveries: Delivery[];
+  deliveryCollections: DeliveryCollectionRecord[];
   businessProfile: BusinessProfile | null;
   depotLocation: DepotLocation | null;
   teamMembers: BusinessMembership[];
@@ -230,6 +254,32 @@ interface AppContextValue {
     updatedProducts: Product[]
   ) => Promise<void>;
   saveOrder: (order: Order, customerBalanceDeltaMinor?: number) => Promise<void>;
+  convertOrderToSale: (
+    orderId: string,
+    options?: { deductInventory?: boolean; markFulfilledNow?: boolean; delivery?: Delivery | null }
+  ) => Promise<{ order: Order; sale: Sale; alreadyConverted: boolean }>;
+  recordOrderPayment: (
+    orderId: string,
+    record: PaymentRecord
+  ) => Promise<{ order: Order; applied: boolean; alreadyApplied: boolean; overpaymentMinor: number }>;
+  recordSalePayment: (
+    saleId: string,
+    record: PaymentRecord
+  ) => Promise<{ sale: Sale; applied: boolean; alreadyApplied: boolean; overpaymentMinor: number }>;
+  cancelOrder: (orderId: string, reason?: string) => Promise<Order>;
+  reconcileDeliveryToOrderAndSale: (
+    deliveryId: string,
+    options?: { deductInventory?: boolean }
+  ) => Promise<{ order: Order; sale: Sale; delivery: Delivery; alreadyConverted: boolean }>;
+  submitRiderDeliveryHandover: (input: {
+    delivery: Delivery;
+    deliveryOutcome: DeliveryOutcome;
+    collectionOutcome: DeliveryCollectionOutcome;
+    collections: DeliveryCollectionRecord[];
+    recipientConfirmationName: string;
+    completionNotes: string;
+    handoverConfirmedAt: number;
+  }) => Promise<{ updatedDelivery: Delivery; synced: boolean }>;
   saveExpense: (expense: Expense) => Promise<void>;
   saveCsvImportRecord: (record: CsvImportRecord) => Promise<void>;
   saveSupportReport: (report: SupportReport) => Promise<void>;
@@ -314,6 +364,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [csvImports, setCsvImports] = useState<CsvImportRecord[]>([]);
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
+  const [deliveryCollections, setDeliveryCollections] = useState<DeliveryCollectionRecord[]>([]);
   const [businessProfile, setBusinessProfile] = useState<BusinessProfile | null>(null);
   const [depotLocation, setDepotLocation] = useState<DepotLocation | null>(null);
   const [teamMembers, setTeamMembers] = useState<BusinessMembership[]>([]);
@@ -415,7 +466,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshLocalRecords = useCallback(
     async (targetBizId?: string) => {
       const bizId = targetBizId || activeBusiness?.id || 'local';
-      const [c, p, im, s, o, ex, csv, d, bp, depot, st, tm, ti, ra, cf, dbStatus] = await Promise.all([
+      const [c, p, im, s, o, ex, csv, d, dcol, bp, depot, st, tm, ti, ra, cf, dbStatus] = await Promise.all([
         localDb.listCustomers(bizId),
         localDb.listProducts(bizId),
         localDb.listInventoryMovements(bizId),
@@ -424,6 +475,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         localDb.listExpenses(bizId),
         localDb.listCsvImports(bizId),
         localDb.listDeliveries(bizId),
+        localDb.listDeliveryCollections(bizId),
         localDb.getBusinessProfile(bizId),
         localDb.getDepotLocation(bizId),
         localDb.getSettings(),
@@ -441,6 +493,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setExpenses(ex);
       setCsvImports(csv);
       setDeliveries(d);
+      setDeliveryCollections(dcol);
       setBusinessProfile(bp || null);
       setDepotLocation(depot || null);
       setSettings(st);
@@ -1185,6 +1238,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       )
     );
 
+    if (!isRider) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, `businesses/${bizId}/deliveryCollections`), limit(200)),
+          async (snap) => {
+            const batch: DeliveryCollectionRecord[] = [];
+            snap.forEach((d) => {
+              batch.push(d.data() as DeliveryCollectionRecord);
+            });
+            await localDb.putDeliveryCollectionsBatch(batch);
+            const allLocal = await localDb.listDeliveryCollections(bizId);
+            setDeliveryCollections(allLocal);
+          },
+          () => {
+            // Non-fatal if collection rules are not yet deployed in production
+          }
+        )
+      );
+    }
+
     // Settings: profile & depot
     unsubs.push(
       onSnapshot(
@@ -1327,6 +1400,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const signOutUser = useCallback(async () => {
+    const currentUid = auth.currentUser?.uid || user?.uid;
+    if (currentUid) {
+      await deactivateDevicePushToken(currentUid, getOrCreatePushDeviceId()).catch(() => undefined);
+    }
+    clearNativeTokenOnLogout();
     await localDb.clearSessionContext();
     await localDb.saveSettings({ lastActiveBusinessId: null });
     setIsOfflineSessionRestored(false);
@@ -1344,7 +1422,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await refreshLocalRecords('local');
     setBootState('unauthenticated');
     appNavigationManager.setWorkspace('local', { resetToRoot: true });
-  }, [refreshLocalRecords]);
+  }, [refreshLocalRecords, user?.uid]);
 
   const hasLinkedGoogleAccount = hasLinkedGoogleProvider(user);
 
@@ -2302,9 +2380,623 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (bizId !== 'local') {
         await enqueueBusinessSync(bizId, 'orders', record.id, record);
+        if (user?.uid && navigator.onLine && (order.version || 0) === 0) {
+          void emitBusinessNotificationEvent({
+            businessId: bizId,
+            actorUid: user.uid,
+            type: 'new_order',
+            dedupeKey: `new_order_${record.id}`,
+            orderId: record.id,
+            entityRef: record.orderNumber,
+            targetScreen: 'sales_orders',
+            title: `New Order ${record.orderNumber}`,
+            body: `A new order was created for ${record.customerName}.`,
+          });
+        }
       }
     },
     [workspaceId, user?.uid]
+  );
+
+  const convertOrderToSale = useCallback(
+    async (
+      orderId: string,
+      options?: { deductInventory?: boolean; markFulfilledNow?: boolean; delivery?: Delivery | null }
+    ): Promise<{ order: Order; sale: Sale; alreadyConverted: boolean }> => {
+      const bizId = workspaceId;
+      const actorUid = user?.uid || 'local';
+      const actorName = user?.displayName || activeMembership?.displayName || 'Business';
+
+      const targetOrder = orders.find((o) => o.id === orderId);
+      if (!targetOrder) throw new Error('Order not found.');
+
+      const existingSale = targetOrder.saleId ? sales.find((s) => s.id === targetOrder.saleId) || null : null;
+      const linkedDelivery =
+        options?.delivery || (targetOrder.deliveryId ? deliveries.find((d) => d.id === targetOrder.deliveryId) || null : null);
+
+      const conversion = buildConvertedSaleFromOrder({
+        order: targetOrder,
+        existingSale,
+        delivery: linkedDelivery,
+        actorUid,
+        actorName,
+        products,
+        existingMovements: inventoryMovements,
+        deductInventory: options?.deductInventory,
+        markFulfilledNow: options?.markFulfilledNow ?? true,
+      });
+
+      if (conversion.alreadyConverted) {
+        return { order: conversion.order, sale: conversion.sale, alreadyConverted: true };
+      }
+
+      const updatedDelivery: Delivery | null = linkedDelivery
+        ? {
+            ...linkedDelivery,
+            orderNumber: conversion.order.orderNumber,
+            orderTotalMinor: conversion.order.totalMinor,
+            orderAmountPaidMinor: conversion.sale.amountPaidMinor,
+            amountToCollectMinor: Math.max(0, conversion.order.totalMinor - conversion.sale.amountPaidMinor),
+            collectionPendingReconciliation: false,
+            reconciledAt: Date.now(),
+            reconciledSaleId: conversion.sale.id,
+            updatedAt: Date.now(),
+            version: (linkedDelivery.version || 1) + 1,
+          }
+        : null;
+
+      await localDb.convertOrderToSaleLocalAtomic({
+        order: conversion.order,
+        sale: conversion.sale,
+        delivery: updatedDelivery,
+        movements: conversion.inventoryMovements,
+        updatedProducts: conversion.updatedProducts,
+      });
+
+      setOrders((prev) =>
+        [conversion.order, ...prev.filter((o) => o.id !== conversion.order.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      setSales((prev) =>
+        [conversion.sale, ...prev.filter((s) => s.id !== conversion.sale.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      if (updatedDelivery) {
+        setDeliveries((prev) =>
+          [updatedDelivery, ...prev.filter((d) => d.id !== updatedDelivery.id)].sort((a, b) => b.createdAt - a.createdAt)
+        );
+      }
+      if (conversion.inventoryMovements.length > 0) {
+        const mvIds = new Set(conversion.inventoryMovements.map((m) => m.id));
+        setInventoryMovements((prev) =>
+          [...conversion.inventoryMovements, ...prev.filter((m) => !mvIds.has(m.id))].sort((a, b) => b.timestamp - a.timestamp)
+        );
+      }
+      if (conversion.updatedProducts.length > 0) {
+        const pMap = new Map(conversion.updatedProducts.map((p) => [p.id, p]));
+        setProducts((prev) =>
+          prev.map((p) => pMap.get(p.id) || p).sort((a, b) => a.name.localeCompare(b.name))
+        );
+      }
+
+      if (bizId !== 'local') {
+        await enqueueBusinessSync(bizId, 'orders', conversion.order.id, conversion.order);
+        await enqueueBusinessSync(bizId, 'sales', conversion.sale.id, conversion.sale);
+        if (updatedDelivery) {
+          await enqueueBusinessSync(bizId, 'deliveries', updatedDelivery.id, updatedDelivery);
+        }
+        for (const p of conversion.updatedProducts) {
+          await enqueueBusinessSync(bizId, 'products', p.id, p);
+        }
+        for (const mv of conversion.inventoryMovements) {
+          await enqueueBusinessSync(bizId, 'inventoryMovements', mv.id, mv);
+        }
+      }
+
+      return { order: conversion.order, sale: conversion.sale, alreadyConverted: false };
+    },
+    [workspaceId, user?.uid, user?.displayName, activeMembership?.displayName, orders, sales, deliveries, products, inventoryMovements]
+  );
+
+  const recordOrderPayment = useCallback(
+    async (
+      orderId: string,
+      record: PaymentRecord
+    ): Promise<{ order: Order; applied: boolean; alreadyApplied: boolean; overpaymentMinor: number }> => {
+      const bizId = workspaceId;
+      const targetOrder = orders.find((o) => o.id === orderId);
+      if (!targetOrder) throw new Error('Order not found.');
+      if (targetOrder.status === 'cancelled') {
+        throw new Error('Cannot record payments on a cancelled order.');
+      }
+      if (targetOrder.saleId) {
+        throw new Error('This order has already been converted to a sale. Record payment on its linked sale instead.');
+      }
+
+      const applied = applyPaymentRecordIdempotent({
+        totalMinor: targetOrder.totalMinor,
+        existingPayments: targetOrder.paymentHistory || [],
+        existingAmountPaidMinor: targetOrder.amountPaidMinor || 0,
+        record: { ...record, businessId: bizId, orderId, source: record.source || 'order' },
+      });
+
+      if (applied.alreadyApplied) {
+        return { order: targetOrder, applied: false, alreadyApplied: true, overpaymentMinor: 0 };
+      }
+
+      const now = Date.now();
+      const updatedOrder: Order = {
+        ...targetOrder,
+        paymentHistory: applied.paymentHistory,
+        amountPaidMinor: applied.amountPaidMinor,
+        paymentStatus: applied.paymentStatus,
+        updatedAt: now,
+        version: (targetOrder.version || 1) + 1,
+      };
+
+      const updatedCust = await localDb.putOrderWithBalanceAtomic(
+        updatedOrder,
+        applied.customerBalanceDeltaMinor
+      );
+
+      setOrders((prev) =>
+        [updatedOrder, ...prev.filter((o) => o.id !== updatedOrder.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      if (updatedCust) {
+        setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
+      }
+
+      // Sync linked open delivery's amountToCollectMinor so riders always see exact balance due
+      const linkedDel = targetOrder.deliveryId
+        ? deliveries.find((d) => d.id === targetOrder.deliveryId && !['completed', 'cancelled'].includes(d.status))
+        : undefined;
+      let updatedDelivery: Delivery | null = null;
+      if (linkedDel) {
+        updatedDelivery = {
+          ...linkedDel,
+          orderNumber: updatedOrder.orderNumber,
+          orderTotalMinor: updatedOrder.totalMinor,
+          orderAmountPaidMinor: updatedOrder.amountPaidMinor,
+          amountToCollectMinor: Math.max(0, updatedOrder.totalMinor - applied.amountPaidMinor),
+          updatedAt: now,
+          version: (linkedDel.version || 1) + 1,
+        };
+        await localDb.putDelivery(updatedDelivery);
+        setDeliveries((prev) =>
+          [updatedDelivery!, ...prev.filter((d) => d.id !== updatedDelivery!.id)].sort((a, b) => b.createdAt - a.createdAt)
+        );
+      }
+
+      if (bizId !== 'local') {
+        await enqueueBusinessSync(bizId, 'orders', updatedOrder.id, updatedOrder);
+        if (updatedCust) await enqueueBusinessSync(bizId, 'customers', updatedCust.id, updatedCust);
+        if (updatedDelivery) await enqueueBusinessSync(bizId, 'deliveries', updatedDelivery.id, updatedDelivery);
+        if (user?.uid && navigator.onLine && applied.applied) {
+          void emitBusinessNotificationEvent({
+            businessId: bizId,
+            actorUid: user.uid,
+            type: record.type === 'refund' ? 'order_refunded' : 'payment_recorded',
+            dedupeKey: `${record.type === 'refund' ? 'refund' : 'payment'}_${record.id}`,
+            orderId: updatedOrder.id,
+            deliveryId: updatedDelivery?.id,
+            entityRef: updatedOrder.orderNumber,
+            targetScreen: 'sales_sales',
+            title: record.type === 'refund' ? `Refund Recorded (${updatedOrder.orderNumber})` : `Payment Recorded (${updatedOrder.orderNumber})`,
+            body: `Open DeliverPin to review updated payment status.`,
+          });
+        }
+      }
+
+      return {
+        order: updatedOrder,
+        applied: applied.applied,
+        alreadyApplied: false,
+        overpaymentMinor: applied.overpaymentMinor,
+      };
+    },
+    [workspaceId, orders, deliveries]
+  );
+
+  const recordSalePayment = useCallback(
+    async (
+      saleId: string,
+      record: PaymentRecord
+    ): Promise<{ sale: Sale; applied: boolean; alreadyApplied: boolean; overpaymentMinor: number }> => {
+      const bizId = workspaceId;
+      const targetSale = sales.find((s) => s.id === saleId);
+      if (!targetSale) throw new Error('Sale not found.');
+
+      const mergedExisting = (() => {
+        const seen = new Set<string>();
+        const out: PaymentRecord[] = [];
+        for (const p of [...(targetSale.splitPayments || []), ...(targetSale.paymentHistory || [])]) {
+          if (!p || !p.id || seen.has(p.id)) continue;
+          seen.add(p.id);
+          out.push(p);
+        }
+        return out;
+      })();
+
+      const applied = applyPaymentRecordIdempotent({
+        totalMinor: targetSale.totalMinor,
+        existingPayments: mergedExisting,
+        existingAmountPaidMinor: targetSale.amountPaidMinor || 0,
+        record: { ...record, businessId: bizId, saleId, orderId: targetSale.orderId || null, source: record.source || 'sale' },
+      });
+
+      if (applied.alreadyApplied) {
+        return { sale: targetSale, applied: false, alreadyApplied: true, overpaymentMinor: 0 };
+      }
+
+      const now = Date.now();
+      const updatedSale: Sale = {
+        ...targetSale,
+        paymentHistory: applied.paymentHistory,
+        amountPaidMinor: applied.amountPaidMinor,
+        paymentStatus: applied.paymentStatus,
+        updatedAt: now,
+        version: (targetSale.version || 1) + 1,
+      };
+
+      const updatedCust = await localDb.putSaleWithBalanceAtomic(
+        updatedSale,
+        applied.customerBalanceDeltaMinor
+      );
+      setSales((prev) =>
+        [updatedSale, ...prev.filter((s) => s.id !== updatedSale.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      if (updatedCust) {
+        setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
+      }
+
+      // Mirror payment status onto originating order if linked
+      let updatedOrder: Order | null = null;
+      if (targetSale.orderId) {
+        const origOrder = orders.find((o) => o.id === targetSale.orderId);
+        if (origOrder) {
+          updatedOrder = {
+            ...origOrder,
+            paymentHistory: applied.paymentHistory,
+            amountPaidMinor: applied.amountPaidMinor,
+            paymentStatus: applied.paymentStatus,
+            updatedAt: now,
+            version: (origOrder.version || 1) + 1,
+          };
+          await localDb.putOrder(updatedOrder);
+          setOrders((prev) =>
+            [updatedOrder!, ...prev.filter((o) => o.id !== updatedOrder!.id)].sort((a, b) => b.createdAt - a.createdAt)
+          );
+        }
+      }
+
+      if (bizId !== 'local') {
+        await enqueueBusinessSync(bizId, 'sales', updatedSale.id, updatedSale);
+        if (updatedCust) await enqueueBusinessSync(bizId, 'customers', updatedCust.id, updatedCust);
+        if (updatedOrder) await enqueueBusinessSync(bizId, 'orders', updatedOrder.id, updatedOrder);
+      }
+
+      return {
+        sale: updatedSale,
+        applied: applied.applied,
+        alreadyApplied: false,
+        overpaymentMinor: applied.overpaymentMinor,
+      };
+    },
+    [workspaceId, sales, orders]
+  );
+
+  const cancelOrder = useCallback(
+    async (orderId: string, reason?: string): Promise<Order> => {
+      const bizId = workspaceId;
+      const targetOrder = orders.find((o) => o.id === orderId);
+      if (!targetOrder) throw new Error('Order not found.');
+      if (targetOrder.saleId) {
+        throw new Error('Cannot cancel an order that has already been converted to a sale. Record a refund on the sale instead.');
+      }
+      if (targetOrder.status === 'cancelled') return targetOrder;
+
+      const delta = computeCustomerBalanceDeltaForOrderCancel(targetOrder);
+      const now = Date.now();
+      const updatedOrder: Order = {
+        ...targetOrder,
+        status: 'cancelled',
+        cancelledAt: now,
+        cancelledBy: user?.uid || 'local',
+        cancelReason: reason?.trim() || 'Cancelled',
+        updatedAt: now,
+        version: (targetOrder.version || 1) + 1,
+      };
+
+      const updatedCust = await localDb.putOrderWithBalanceAtomic(updatedOrder, delta);
+      setOrders((prev) =>
+        [updatedOrder, ...prev.filter((o) => o.id !== updatedOrder.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      if (updatedCust) {
+        setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
+      }
+
+      if (bizId !== 'local') {
+        await enqueueBusinessSync(bizId, 'orders', updatedOrder.id, updatedOrder);
+        if (user?.uid && navigator.onLine) {
+          void emitBusinessNotificationEvent({
+            businessId: bizId,
+            actorUid: user.uid,
+            type: 'order_cancelled',
+            dedupeKey: `order_cancelled_${updatedOrder.id}_${updatedOrder.version}`,
+            orderId: updatedOrder.id,
+            entityRef: updatedOrder.orderNumber,
+            targetScreen: 'sales_orders',
+            title: `Order Cancelled (${updatedOrder.orderNumber})`,
+            body: `An order was cancelled. Open DeliverPin for details.`,
+          });
+        }
+        if (updatedCust) await enqueueBusinessSync(bizId, 'customers', updatedCust.id, updatedCust);
+      }
+
+      return updatedOrder;
+    },
+    [workspaceId, orders, user?.uid]
+  );
+
+  const submitRiderDeliveryHandover = useCallback(
+    async (input: {
+      delivery: Delivery;
+      deliveryOutcome: DeliveryOutcome;
+      collectionOutcome: DeliveryCollectionOutcome;
+      collections: DeliveryCollectionRecord[];
+      recipientConfirmationName: string;
+      completionNotes: string;
+      handoverConfirmedAt: number;
+    }): Promise<{ updatedDelivery: Delivery; synced: boolean }> => {
+      const actor = {
+        uid: user?.uid || 'local',
+        name: user?.displayName || activeMembership?.displayName || 'Rider',
+      };
+      const isCompleted = input.deliveryOutcome === 'completed';
+      const collectedTotalMinor = input.collections.reduce(
+        (sum, c) => sum + (Number.isFinite(c.amountMinor) && c.amountMinor > 0 ? Math.round(c.amountMinor) : 0),
+        0
+      );
+      const now = Date.now();
+
+      const localDelivery: Delivery = {
+        ...input.delivery,
+        status: isCompleted ? 'completed' : 'cancelled',
+        completedAt: isCompleted ? now : input.delivery.completedAt,
+        handoverConfirmedAt: input.handoverConfirmedAt,
+        deliveryOutcome: input.deliveryOutcome,
+        collectionOutcome: input.collectionOutcome,
+        collectedTotalMinor,
+        collectionPendingReconciliation: Boolean(input.delivery.orderId) && (isCompleted || collectedTotalMinor > 0),
+        recipientConfirmationName: input.recipientConfirmationName.trim(),
+        completionNotes: input.completionNotes.trim(),
+        updatedAt: now,
+        version: (input.delivery.version || 1) + 1,
+      };
+
+      // Always persist locally first so offline submissions are NEVER lost
+      await localDb.putDeliveryWithCollectionsAtomic(localDelivery, input.collections);
+      setDeliveries((prev) =>
+        [localDelivery, ...prev.filter((d) => d.id !== localDelivery.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      if (input.collections.length > 0) {
+        const colIds = new Set(input.collections.map((c) => c.id));
+        setDeliveryCollections((prev) =>
+          [...input.collections, ...prev.filter((c) => !colIds.has(c.id))].sort((a, b) => b.recordedAt - a.recordedAt)
+        );
+      }
+
+      if (workspaceId === 'local') {
+        return { updatedDelivery: localDelivery, synced: true };
+      }
+
+      const result = await submitRiderDeliveryCompletionWithCollection({
+        ...input,
+        actor,
+      });
+
+      if (navigator.onLine && user?.uid && activeBusiness?.id) {
+        void emitBusinessNotificationEvent({
+          businessId: activeBusiness.id,
+          actorUid: user.uid,
+          type: isCompleted ? 'handover_completed' : 'handover_failed',
+          dedupeKey: `${isCompleted ? 'handover_ok' : 'handover_fail'}_${localDelivery.id}_${localDelivery.version}`,
+          deliveryId: localDelivery.id,
+          orderId: localDelivery.orderId || undefined,
+          assignedToUid: localDelivery.assignedToUid,
+          entityRef: localDelivery.deliveryNumber,
+          targetScreen: 'delivery_detail',
+          title: isCompleted
+            ? `Delivery Completed (${localDelivery.deliveryNumber})`
+            : `Delivery Issue (${localDelivery.deliveryNumber})`,
+          body: isCompleted
+            ? `Handover confirmed. Open DeliverPin to review and record sale.`
+            : `A delivery could not be completed. Open DeliverPin for details.`,
+        });
+      }
+
+      if (!result.synced) {
+        await enqueueBusinessSync(workspaceId, 'deliveries', result.updatedDelivery.id, result.updatedDelivery);
+        for (const col of input.collections) {
+          await enqueueBusinessSync(workspaceId, 'deliveryCollections', col.id, col);
+        }
+      }
+      return result;
+    },
+    [workspaceId, user?.uid, user?.displayName, activeMembership?.displayName]
+  );
+
+  const reconcileDeliveryToOrderAndSale = useCallback(
+    async (
+      deliveryId: string,
+      options?: { deductInventory?: boolean }
+    ): Promise<{ order: Order; sale: Sale; delivery: Delivery; alreadyConverted: boolean }> => {
+      const bizId = workspaceId;
+      const actor = {
+        uid: user?.uid || 'local',
+        name: user?.displayName || activeMembership?.displayName || 'Business',
+      };
+      const targetDel = deliveries.find((d) => d.id === deliveryId);
+      if (!targetDel) throw new Error('Delivery not found.');
+      if (!targetDel.orderId) throw new Error('This delivery is not linked to an order.');
+
+      const cols = deliveryCollections.filter((c) => c.deliveryId === deliveryId);
+
+      // Prefer atomic Firestore transaction when online in a cloud business
+      if (bizId !== 'local' && isOnline && user) {
+        const res = await reconcileDeliveryToOrderAndSaleAtomic({
+          businessId: bizId,
+          delivery: targetDel,
+          collections: cols,
+          actor,
+          deductInventory: options?.deductInventory,
+          products,
+          existingMovements: inventoryMovements,
+        });
+
+        const markedCols = cols.map((c) => ({
+          ...c,
+          reconciledAt: res.delivery.reconciledAt || Date.now(),
+          reconciledSaleId: res.sale.id,
+        }));
+        const updatedCust = await localDb.convertOrderToSaleLocalAtomic({
+          order: res.order,
+          sale: res.sale,
+          delivery: res.delivery,
+          collectionsToMarkReconciled: markedCols,
+          customerBalanceDeltaMinor: res.customerBalanceDeltaMinor,
+          movements: res.inventoryMovements,
+          updatedProducts: res.updatedProducts,
+        });
+        setOrders((prev) => [res.order, ...prev.filter((o) => o.id !== res.order.id)].sort((a, b) => b.createdAt - a.createdAt));
+        setSales((prev) => [res.sale, ...prev.filter((s) => s.id !== res.sale.id)].sort((a, b) => b.createdAt - a.createdAt));
+        setDeliveries((prev) => [res.delivery, ...prev.filter((d) => d.id !== res.delivery.id)].sort((a, b) => b.createdAt - a.createdAt));
+        if (markedCols.length > 0) {
+          const map = new Map(markedCols.map((c) => [c.id, c]));
+          setDeliveryCollections((prev) => prev.map((c) => map.get(c.id) || c));
+        }
+        if (updatedCust) {
+          setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
+        }
+        if (res.inventoryMovements.length > 0) {
+          const mvIds = new Set(res.inventoryMovements.map((m) => m.id));
+          setInventoryMovements((prev) =>
+            [...res.inventoryMovements, ...prev.filter((m) => !mvIds.has(m.id))].sort((a, b) => b.timestamp - a.timestamp)
+          );
+        }
+        if (res.updatedProducts.length > 0) {
+          const pMap = new Map(res.updatedProducts.map((p) => [p.id, p]));
+          setProducts((prev) => prev.map((p) => pMap.get(p.id) || p).sort((a, b) => a.name.localeCompare(b.name)));
+        }
+        return {
+          order: res.order,
+          sale: res.sale,
+          delivery: res.delivery,
+          alreadyConverted: res.alreadyConverted,
+        };
+      }
+
+      // Offline / local fallback: atomic IndexedDB conversion + queue sync
+      const targetOrder = orders.find((o) => o.id === targetDel.orderId);
+      if (!targetOrder) throw new Error('Linked order not found locally.');
+
+      let workingPayments = [...(targetOrder.paymentHistory || [])];
+      let workingPaid = targetOrder.amountPaidMinor || 0;
+      let totalCustomerBalanceDelta = 0;
+
+      for (const col of cols) {
+        if (col.amountMinor <= 0) continue;
+        const payRec = deliveryCollectionToPaymentRecord(col, targetOrder.saleId);
+        const applied = applyPaymentRecordIdempotent({
+          totalMinor: targetOrder.totalMinor,
+          existingPayments: workingPayments,
+          existingAmountPaidMinor: workingPaid,
+          record: payRec,
+        });
+        workingPayments = applied.paymentHistory;
+        workingPaid = applied.amountPaidMinor;
+        totalCustomerBalanceDelta += applied.customerBalanceDeltaMinor;
+      }
+
+      const existingSale = targetOrder.saleId ? sales.find((s) => s.id === targetOrder.saleId) || null : null;
+      const conversion = buildConvertedSaleFromOrder({
+        order: {
+          ...targetOrder,
+          paymentHistory: workingPayments,
+          amountPaidMinor: workingPaid,
+          deliveryCompletedAt: targetDel.completedAt || Date.now(),
+        },
+        existingSale,
+        delivery: targetDel,
+        actorUid: actor.uid,
+        actorName: actor.name,
+        products,
+        existingMovements: inventoryMovements,
+        deductInventory: options?.deductInventory,
+        markFulfilledNow: targetDel.status === 'completed',
+      });
+
+      const finalDelivery: Delivery = {
+        ...targetDel,
+        orderNumber: conversion.order.orderNumber,
+        orderTotalMinor: conversion.order.totalMinor,
+        orderAmountPaidMinor: workingPaid,
+        amountToCollectMinor: Math.max(0, conversion.order.totalMinor - workingPaid),
+        collectionPendingReconciliation: false,
+        reconciledAt: Date.now(),
+        reconciledSaleId: conversion.sale.id,
+        updatedAt: Date.now(),
+        version: (targetDel.version || 1) + 1,
+      };
+      const markedCols = cols.map((c) => ({
+        ...c,
+        reconciledAt: finalDelivery.reconciledAt,
+        reconciledSaleId: conversion.sale.id,
+      }));
+      const updatedCust = await localDb.convertOrderToSaleLocalAtomic({
+        order: conversion.order,
+        sale: conversion.sale,
+        delivery: finalDelivery,
+        collectionsToMarkReconciled: markedCols,
+        customerBalanceDeltaMinor: totalCustomerBalanceDelta,
+        movements: conversion.inventoryMovements,
+        updatedProducts: conversion.updatedProducts,
+      });
+
+      setOrders((prev) => [conversion.order, ...prev.filter((o) => o.id !== conversion.order.id)].sort((a, b) => b.createdAt - a.createdAt));
+      setSales((prev) => [conversion.sale, ...prev.filter((s) => s.id !== conversion.sale.id)].sort((a, b) => b.createdAt - a.createdAt));
+      setDeliveries((prev) => [finalDelivery, ...prev.filter((d) => d.id !== finalDelivery.id)].sort((a, b) => b.createdAt - a.createdAt));
+      if (updatedCust) {
+        setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
+      }
+      if (bizId !== 'local') {
+        await enqueueBusinessSync(bizId, 'orders', conversion.order.id, conversion.order);
+        await enqueueBusinessSync(bizId, 'sales', conversion.sale.id, conversion.sale);
+        await enqueueBusinessSync(bizId, 'deliveries', finalDelivery.id, finalDelivery);
+        if (updatedCust) await enqueueBusinessSync(bizId, 'customers', updatedCust.id, updatedCust);
+        if (user?.uid && navigator.onLine && !conversion.alreadyConverted) {
+          void emitBusinessNotificationEvent({
+            businessId: bizId,
+            actorUid: user.uid,
+            type: 'reconciliation_completed',
+            dedupeKey: `reconciled_${finalDelivery.id}_${conversion.sale.id}`,
+            deliveryId: finalDelivery.id,
+            orderId: conversion.order.id,
+            saleId: conversion.sale.id,
+            entityRef: conversion.sale.saleNumber,
+            targetScreen: 'sales_sales',
+            title: `Sale Recorded (${conversion.sale.saleNumber})`,
+            body: `Delivery ${finalDelivery.deliveryNumber} was reconciled to a sale.`,
+          });
+        }
+      }
+
+      return {
+        order: conversion.order,
+        sale: conversion.sale,
+        delivery: finalDelivery,
+        alreadyConverted: conversion.alreadyConverted,
+      };
+    },
+    [workspaceId, user, isOnline, activeMembership?.displayName, deliveries, deliveryCollections, orders, sales, products, inventoryMovements]
   );
 
   const saveDelivery = useCallback(
@@ -2364,6 +3056,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [workspaceId, user?.uid]
   );
 
+  // Register/refresh native Android FCM device token for the verified signed-in user
+  useEffect(() => {
+    if (!user?.uid || !isOnline || bootState !== 'authenticated') return;
+    const token = getNativeFcmToken();
+    if (!token) return;
+    const activeBizIds = memberships
+      .filter((m) => m.status === 'active' && !m.removedAt)
+      .map((m) => m.businessId);
+    void registerDevicePushToken(user.uid, {
+      deviceId: getOrCreatePushDeviceId(),
+      token,
+      platform: 'android',
+      businessIds: activeBizIds,
+    });
+  }, [user?.uid, isOnline, bootState, memberships]);
+
   const updateSettings = useCallback(async (partial: Partial<AppSettings>) => {
     if (partial.theme) {
       applyThemeMode(partial.theme);
@@ -2373,7 +3081,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     const next = await localDb.saveSettings(partial);
     setSettings(next);
-  }, []);
+    if (partial.notificationPreferences || typeof partial.soundAlertsEnabled === 'boolean') {
+      const normalized = normalizeNotificationPreferences(
+        next.notificationPreferences,
+        next.soundAlertsEnabled
+      );
+      syncNotificationPreferencesToHost(normalized);
+      if (user?.uid && navigator.onLine) {
+        void saveUserNotificationPreferences(user.uid, normalized);
+      }
+    }
+  }, [user?.uid]);
 
   const markNotificationRead = useCallback(
     async (id: string) => {
@@ -2458,6 +3176,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         expenses,
         csvImports,
         deliveries,
+        deliveryCollections,
         businessProfile,
         depotLocation,
         teamMembers,
@@ -2496,6 +3215,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveSale,
         recordPosSale,
         saveOrder,
+        convertOrderToSale,
+        recordOrderPayment,
+        recordSalePayment,
+        cancelOrder,
+        reconcileDeliveryToOrderAndSale,
+        submitRiderDeliveryHandover,
         saveExpense,
         saveCsvImportRecord,
         saveSupportReport,
