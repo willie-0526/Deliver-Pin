@@ -241,17 +241,17 @@ service cloud.firestore {
         && incoming().businessId == existing().businessId
         && incoming().role == existing().role
         && incoming().inviteeEmail == existing().inviteeEmail
-        && incoming().permissions == existing().permissions
+        && incoming().get('permissions', null) == existing().get('permissions', null)
         && !('rawToken' in incoming())
         && !('rawCode' in incoming())
-        && (!('codeHash' in incoming()) || isValidTokenHash(incoming().codeHash))
+        && (!('codeHash' in incoming()) || incoming().codeHash == existing().get('codeHash', null) || isValidTokenHash(incoming().codeHash))
         && (
           isBusinessOwner(existing().businessId)
           || (
             existing().status == 'pending'
             && existing().inviteeEmail.lower() == request.auth.token.email.lower()
             && incoming().status in ['accepted', 'rejected', 'expired']
-            && incoming().tokenHash == existing().tokenHash
+            && incoming().get('tokenHash', null) == existing().get('tokenHash', null)
             && incoming().get('codeHash', null) == existing().get('codeHash', null)
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'respondedAt', 'acceptedByUid'])
             && (
@@ -338,17 +338,17 @@ service cloud.firestore {
           && incoming().businessId == existing().businessId
           && incoming().role == existing().role
           && incoming().inviteeEmail == existing().inviteeEmail
-          && incoming().permissions == existing().permissions
+          && incoming().get('permissions', null) == existing().get('permissions', null)
           && !('rawToken' in incoming())
           && !('rawCode' in incoming())
-          && (!('codeHash' in incoming()) || isValidTokenHash(incoming().codeHash))
+          && (!('codeHash' in incoming()) || incoming().codeHash == existing().get('codeHash', null) || isValidTokenHash(incoming().codeHash))
           && (
             isBusinessOwner(businessId)
             || (
               existing().status == 'pending'
               && existing().inviteeEmail.lower() == request.auth.token.email.lower()
               && incoming().status in ['accepted', 'rejected', 'expired']
-              && incoming().tokenHash == existing().tokenHash
+              && incoming().get('tokenHash', null) == existing().get('tokenHash', null)
               && incoming().get('codeHash', null) == existing().get('codeHash', null)
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'respondedAt', 'acceptedByUid'])
               && (

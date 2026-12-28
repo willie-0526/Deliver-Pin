@@ -455,29 +455,51 @@ export async function renewTeamInvitation(
   };
 
   try {
-    const batch = writeBatch(db);
-    // Invalidate both previous token and previous code previews immediately
-    if (invitation.tokenHash && /^[a-f0-9]{64}$/.test(invitation.tokenHash)) {
-      batch.set(
-        doc(db, 'invitationPreviews', invitation.tokenHash),
-        { status: 'revoked', updatedAt: now },
-        { merge: true }
-      );
-    }
-    if (invitation.codeHash && /^[a-f0-9]{64}$/.test(invitation.codeHash)) {
-      batch.set(
-        doc(db, 'invitationPreviews', invitation.codeHash),
-        { status: 'revoked', updatedAt: now },
-        { merge: true }
-      );
-    }
-    batch.update(doc(db, 'invitations', invitation.id), patch);
-    batch.update(doc(db, `businesses/${businessId}/invitations`, invitation.id), patch);
-    batch.set(doc(db, 'invitationPreviews', tokenHash), newTokenPreview);
-    batch.set(doc(db, 'invitationPreviews', codeHash), newCodePreview);
-    batch.set(doc(db, `businesses/${businessId}/invitationAuditLogs`, audit.id), audit);
-    await batch.commit();
-    return { invitation: { ...invitation, ...patch }, rawToken, rawCode };
+    const updatedInvitation = await runTransaction(db, async (tx) => {
+      const invRef = doc(db, 'invitations', invitation.id);
+      const bizInvRef = doc(db, `businesses/${businessId}/invitations`, invitation.id);
+      const [invSnap, bizInvSnap] = await Promise.all([tx.get(invRef), tx.get(bizInvRef)]);
+      if (!invSnap.exists()) {
+        throw new Error('Invitation no longer exists.');
+      }
+      const invData = invSnap.data() as BusinessInvitation;
+      if (invData.businessId !== businessId) {
+        throw new Error('This invitation does not belong to the active business.');
+      }
+
+      const isHexHash = (h: unknown): h is string =>
+        typeof h === 'string' && /^[a-f0-9]{64}$/.test(h);
+
+      const oldHashes = new Set<string>();
+      for (const h of [invData.tokenHash, invitation.tokenHash, invData.codeHash, invitation.codeHash]) {
+        if (isHexHash(h) && h !== tokenHash && h !== codeHash) {
+          oldHashes.add(h);
+        }
+      }
+      const oldPreviewRefs = Array.from(oldHashes).map((h) => doc(db, 'invitationPreviews', h));
+      const oldPreviewSnaps = await Promise.all(oldPreviewRefs.map((ref) => tx.get(ref)));
+
+      // Invalidate previous token/code previews ONLY if they already exist for this business
+      // (calling set(..., { merge: true }) on a missing preview triggers allow create and fails!)
+      for (let i = 0; i < oldPreviewRefs.length; i++) {
+        const prevSnap = oldPreviewSnaps[i];
+        if (prevSnap.exists() && prevSnap.data()?.businessId === businessId) {
+          tx.update(oldPreviewRefs[i], { status: 'revoked', updatedAt: now });
+        }
+      }
+
+      tx.update(invRef, patch);
+      if (bizInvSnap.exists()) {
+        tx.update(bizInvRef, patch);
+      } else {
+        tx.set(bizInvRef, { ...invData, ...patch, serverUpdatedAt: serverTimestamp() });
+      }
+      tx.set(doc(db, 'invitationPreviews', tokenHash), newTokenPreview);
+      tx.set(doc(db, 'invitationPreviews', codeHash), newCodePreview);
+      tx.set(doc(db, `businesses/${businessId}/invitationAuditLogs`, audit.id), audit);
+      return { ...invData, ...patch };
+    });
+    return { invitation: updatedInvitation, rawToken, rawCode };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `invitations/${invitation.id}`);
     throw error;
@@ -494,38 +516,53 @@ export async function revokeTeamInvitation(
   const masked = invitation.maskedEmail || maskEmail(invitation.inviteeEmail);
   const roleLabel = formatInviteRoleLabel(invitation.role, invitation.hasRiderAccess);
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'invitations', invitation.id), patch);
-    batch.update(doc(db, `businesses/${businessId}/invitations`, invitation.id), patch);
-    if (invitation.tokenHash && /^[a-f0-9]{64}$/.test(invitation.tokenHash)) {
-      batch.set(
-        doc(db, 'invitationPreviews', invitation.tokenHash),
-        { status: 'revoked', updatedAt: now },
-        { merge: true }
-      );
-    }
-    if (invitation.codeHash && /^[a-f0-9]{64}$/.test(invitation.codeHash)) {
-      batch.set(
-        doc(db, 'invitationPreviews', invitation.codeHash),
-        { status: 'revoked', updatedAt: now },
-        { merge: true }
-      );
-    }
-    if (actor) {
-      const audit: InvitationAuditEvent = {
-        id: generateId('iaud'),
-        businessId,
-        invitationId: invitation.id,
-        action: 'revoked',
-        actorUid: actor.uid,
-        actorName: clampString(actor.name, LIMITS.NAME_MAX),
-        roleLabel,
-        detail: `Invitation revoked for ${masked}.`,
-        timestamp: now,
-      };
-      batch.set(doc(db, `businesses/${businessId}/invitationAuditLogs`, audit.id), audit);
-    }
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      const invRef = doc(db, 'invitations', invitation.id);
+      const bizInvRef = doc(db, `businesses/${businessId}/invitations`, invitation.id);
+      const [invSnap, bizInvSnap] = await Promise.all([tx.get(invRef), tx.get(bizInvRef)]);
+      if (!invSnap.exists()) {
+        throw new Error('Invitation no longer exists.');
+      }
+      const invData = invSnap.data() as BusinessInvitation;
+      if (invData.businessId !== businessId) {
+        throw new Error('This invitation does not belong to the active business.');
+      }
+
+      const isHexHash = (h: unknown): h is string =>
+        typeof h === 'string' && /^[a-f0-9]{64}$/.test(h);
+
+      const hashes = new Set<string>();
+      for (const h of [invData.tokenHash, invitation.tokenHash, invData.codeHash, invitation.codeHash]) {
+        if (isHexHash(h)) hashes.add(h);
+      }
+      const previewRefs = Array.from(hashes).map((h) => doc(db, 'invitationPreviews', h));
+      const previewSnaps = await Promise.all(previewRefs.map((ref) => tx.get(ref)));
+
+      tx.update(invRef, patch);
+      if (bizInvSnap.exists()) {
+        tx.update(bizInvRef, patch);
+      }
+      for (let i = 0; i < previewRefs.length; i++) {
+        const snap = previewSnaps[i];
+        if (snap.exists() && snap.data()?.businessId === businessId) {
+          tx.update(previewRefs[i], { status: 'revoked', updatedAt: now });
+        }
+      }
+      if (actor) {
+        const audit: InvitationAuditEvent = {
+          id: generateId('iaud'),
+          businessId,
+          invitationId: invitation.id,
+          action: 'revoked',
+          actorUid: actor.uid,
+          actorName: clampString(actor.name, LIMITS.NAME_MAX),
+          roleLabel,
+          detail: `Invitation revoked for ${masked}.`,
+          timestamp: now,
+        };
+        tx.set(doc(db, `businesses/${businessId}/invitationAuditLogs`, audit.id), audit);
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `invitations/${invitation.id}`);
     throw error;
@@ -606,26 +643,38 @@ export async function acceptInvitationAtomic(
       if (inv.status !== 'pending') {
         throw new Error(`This invitation is already ${inv.status}.`);
       }
+
+      const isHexHash = (h: unknown): h is string =>
+        typeof h === 'string' && /^[a-f0-9]{64}$/.test(h);
+
+      const bizInvRef = doc(db, `businesses/${inv.businessId}/invitations`, invitationId);
+      const previewHashes = Array.from(
+        new Set([inv.tokenHash, inv.codeHash].filter(isHexHash))
+      );
+      const previewRefs = previewHashes.map((h) => doc(db, 'invitationPreviews', h));
+
+      // Perform ALL reads before any writes (Firestore transaction requirement)
+      const [bizInvSnap, existingMemberSnap, ...previewSnaps] = await Promise.all([
+        tx.get(bizInvRef),
+        tx.get(doc(db, `businesses/${inv.businessId}/members`, user.uid)),
+        ...previewRefs.map((ref) => tx.get(ref)),
+      ]);
+
       if (inv.expiresAt < Date.now()) {
         const expNow = Date.now();
         tx.update(invRef, { status: 'expired', respondedAt: expNow });
-        tx.update(doc(db, `businesses/${inv.businessId}/invitations`, invitationId), {
-          status: 'expired',
-          respondedAt: expNow,
-        });
-        if (inv.tokenHash && /^[a-f0-9]{64}$/.test(inv.tokenHash)) {
-          tx.set(
-            doc(db, 'invitationPreviews', inv.tokenHash),
-            { status: 'expired', updatedAt: expNow },
-            { merge: true }
-          );
+        if (bizInvSnap.exists()) {
+          tx.update(bizInvRef, { status: 'expired', respondedAt: expNow });
         }
-        if (inv.codeHash && /^[a-f0-9]{64}$/.test(inv.codeHash)) {
-          tx.set(
-            doc(db, 'invitationPreviews', inv.codeHash),
-            { status: 'expired', updatedAt: expNow },
-            { merge: true }
-          );
+        for (let i = 0; i < previewRefs.length; i++) {
+          const snap = previewSnaps[i];
+          if (
+            snap.exists() &&
+            snap.data()?.status === 'pending' &&
+            snap.data()?.invitationId === invitationId
+          ) {
+            tx.update(previewRefs[i], { status: 'expired', updatedAt: expNow });
+          }
         }
         throw new Error('This invitation has expired.');
       }
@@ -634,7 +683,6 @@ export async function acceptInvitationAtomic(
       }
 
       const membershipId = `${inv.businessId}_${user.uid}`;
-      const existingMemberSnap = await tx.get(doc(db, `businesses/${inv.businessId}/members`, user.uid));
       if (existingMemberSnap.exists()) {
         const existingMember = existingMemberSnap.data() as BusinessMembership;
         if (existingMember.status === 'active' && !existingMember.removedAt) {
@@ -668,24 +716,22 @@ export async function acceptInvitationAtomic(
         respondedAt: now,
         acceptedByUid: user.uid,
       });
-      tx.update(doc(db, `businesses/${inv.businessId}/invitations`, invitationId), {
-        status: 'accepted',
-        respondedAt: now,
-        acceptedByUid: user.uid,
-      });
-      if (inv.tokenHash && /^[a-f0-9]{64}$/.test(inv.tokenHash)) {
-        tx.set(
-          doc(db, 'invitationPreviews', inv.tokenHash),
-          { status: 'accepted', updatedAt: now },
-          { merge: true }
-        );
+      if (bizInvSnap.exists()) {
+        tx.update(bizInvRef, {
+          status: 'accepted',
+          respondedAt: now,
+          acceptedByUid: user.uid,
+        });
       }
-      if (inv.codeHash && /^[a-f0-9]{64}$/.test(inv.codeHash)) {
-        tx.set(
-          doc(db, 'invitationPreviews', inv.codeHash),
-          { status: 'accepted', updatedAt: now },
-          { merge: true }
-        );
+      for (let i = 0; i < previewRefs.length; i++) {
+        const snap = previewSnaps[i];
+        if (
+          snap.exists() &&
+          snap.data()?.status === 'pending' &&
+          snap.data()?.invitationId === invitationId
+        ) {
+          tx.update(previewRefs[i], { status: 'accepted', updatedAt: now });
+        }
       }
       tx.set(doc(db, 'memberships', membershipId), {
         ...membership,
@@ -739,41 +785,63 @@ export async function rejectInvitation(
 ): Promise<void> {
   try {
     const now = Date.now();
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'invitations', invitationId), { status: 'rejected', respondedAt: now });
-    batch.update(doc(db, `businesses/${businessId}/invitations`, invitationId), {
-      status: 'rejected',
-      respondedAt: now,
+    await runTransaction(db, async (tx) => {
+      const invRef = doc(db, 'invitations', invitationId);
+      const bizInvRef = doc(db, `businesses/${businessId}/invitations`, invitationId);
+      const [invSnap, bizInvSnap] = await Promise.all([tx.get(invRef), tx.get(bizInvRef)]);
+      if (!invSnap.exists()) {
+        throw new Error('Invitation no longer exists.');
+      }
+      const invData = invSnap.data() as BusinessInvitation;
+      if (invData.businessId !== businessId) {
+        throw new Error('This invitation does not belong to the specified business.');
+      }
+      if (invData.status === 'rejected') {
+        return; // Idempotent retry
+      }
+      if (invData.status !== 'pending') {
+        throw new Error(`This invitation is already ${invData.status}.`);
+      }
+
+      const isHexHash = (h: unknown): h is string =>
+        typeof h === 'string' && /^[a-f0-9]{64}$/.test(h);
+
+      const hashes = new Set<string>();
+      for (const h of [invData.tokenHash, options?.tokenHash, invData.codeHash, options?.codeHash]) {
+        if (isHexHash(h)) hashes.add(h);
+      }
+      const previewRefs = Array.from(hashes).map((h) => doc(db, 'invitationPreviews', h));
+      const previewSnaps = await Promise.all(previewRefs.map((ref) => tx.get(ref)));
+
+      tx.update(invRef, { status: 'rejected', respondedAt: now });
+      if (bizInvSnap.exists()) {
+        tx.update(bizInvRef, { status: 'rejected', respondedAt: now });
+      }
+      for (let i = 0; i < previewRefs.length; i++) {
+        const snap = previewSnaps[i];
+        if (
+          snap.exists() &&
+          snap.data()?.status === 'pending' &&
+          snap.data()?.invitationId === invitationId
+        ) {
+          tx.update(previewRefs[i], { status: 'rejected', updatedAt: now });
+        }
+      }
+      if (options?.actorUid) {
+        const audit: InvitationAuditEvent = {
+          id: generateId('iaud'),
+          businessId,
+          invitationId,
+          action: 'declined',
+          actorUid: options.actorUid,
+          actorName: clampString(options.actorName || 'Invitee', LIMITS.NAME_MAX),
+          roleLabel: options.roleLabel,
+          detail: 'Invitation declined by recipient.',
+          timestamp: now,
+        };
+        tx.set(doc(db, `businesses/${businessId}/invitationAuditLogs`, audit.id), audit);
+      }
     });
-    if (options?.tokenHash && /^[a-f0-9]{64}$/.test(options.tokenHash)) {
-      batch.set(
-        doc(db, 'invitationPreviews', options.tokenHash),
-        { status: 'rejected', updatedAt: now },
-        { merge: true }
-      );
-    }
-    if (options?.codeHash && /^[a-f0-9]{64}$/.test(options.codeHash)) {
-      batch.set(
-        doc(db, 'invitationPreviews', options.codeHash),
-        { status: 'rejected', updatedAt: now },
-        { merge: true }
-      );
-    }
-    if (options?.actorUid) {
-      const audit: InvitationAuditEvent = {
-        id: generateId('iaud'),
-        businessId,
-        invitationId,
-        action: 'declined',
-        actorUid: options.actorUid,
-        actorName: clampString(options.actorName || 'Invitee', LIMITS.NAME_MAX),
-        roleLabel: options.roleLabel,
-        detail: 'Invitation declined by recipient.',
-        timestamp: now,
-      };
-      batch.set(doc(db, `businesses/${businessId}/invitationAuditLogs`, audit.id), audit);
-    }
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `invitations/${invitationId}`);
     throw error;
