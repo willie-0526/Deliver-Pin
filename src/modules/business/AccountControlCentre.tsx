@@ -1212,6 +1212,20 @@ const BusinessProfileModal: React.FC<{
   const [requireConsent, setRequireConsent] = useState(
     existing?.communicationSettings?.requireConsentConfirmation ?? true
   );
+  const [mpesaMode, setMpesaMode] = useState<'none' | 'till' | 'paybill' | 'both'>(
+    existing?.mpesaSettings?.mode || 'none'
+  );
+  const [tillNumber, setTillNumber] = useState(existing?.mpesaSettings?.tillNumber || '');
+  const [paybillNumber, setPaybillNumber] = useState(existing?.mpesaSettings?.paybillNumber || '');
+  const [paybillAccountPrefix, setPaybillAccountPrefix] = useState(
+    existing?.mpesaSettings?.paybillAccountPrefix || ''
+  );
+  const [mpesaAccountName, setMpesaAccountName] = useState(
+    existing?.mpesaSettings?.accountDisplayName || ''
+  );
+  const [externalRiderAdvanceRequired, setExternalRiderAdvanceRequired] = useState(
+    existing?.mpesaSettings?.externalRiderAdvanceRequired !== false
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -1237,6 +1251,14 @@ const BusinessProfileModal: React.FC<{
     setPreferredChannel(existing?.communicationSettings?.preferredChannel || 'whatsapp');
     setWhatsappMode(existing?.communicationSettings?.whatsappMode || 'app_share');
     setRequireConsent(existing?.communicationSettings?.requireConsentConfirmation ?? true);
+    setMpesaMode(existing?.mpesaSettings?.mode || 'none');
+    setTillNumber(existing?.mpesaSettings?.tillNumber || '');
+    setPaybillNumber(existing?.mpesaSettings?.paybillNumber || '');
+    setPaybillAccountPrefix(existing?.mpesaSettings?.paybillAccountPrefix || '');
+    setMpesaAccountName(existing?.mpesaSettings?.accountDisplayName || '');
+    setExternalRiderAdvanceRequired(
+      existing?.mpesaSettings?.externalRiderAdvanceRequired !== false
+    );
   }, [open, existing, fallbackName]);
 
   const handleLogoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1311,6 +1333,16 @@ const BusinessProfileModal: React.FC<{
         requireConsentConfirmation: requireConsent,
         updatedAt: Date.now(),
       } satisfies BusinessCommunicationSettings,
+      mpesaSettings: {
+        mode: mpesaMode,
+        tillNumber: clampString(tillNumber, 24),
+        paybillNumber: clampString(paybillNumber, 24),
+        paybillAccountPrefix: clampString(paybillAccountPrefix, 24),
+        accountDisplayName: clampString(mpesaAccountName, LIMITS.NAME_MAX),
+        autoVerifyEnabled: existing?.mpesaSettings?.autoVerifyEnabled === true,
+        externalRiderAdvanceRequired,
+        updatedAt: Date.now(),
+      },
       updatedAt: Date.now(),
       updatedBy: user?.uid || 'local',
     });
@@ -1510,6 +1542,96 @@ const BusinessProfileModal: React.FC<{
               <span>Require explicit recipient opt-in confirmation before sending via WhatsApp Business Cloud API.</span>
             </label>
           </div>
+        </div>
+
+        {/* Business M-Pesa Till / Paybill Settings */}
+        <div className="pt-4 border-t border-slate-200/80 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#0A1C3F]">
+                M-Pesa Payment Receiving (Till / Paybill)
+              </h4>
+              <p className="text-[0.6875rem] text-slate-600 mt-0.5">
+                Customers paying for external-rider deliveries should pay directly into your business Till or Paybill.
+              </p>
+            </div>
+            <span className="px-2 py-0.5 rounded text-[0.625rem] font-bold uppercase tracking-wide shrink-0 bg-amber-50 text-amber-900 border border-amber-300">
+              {existing?.mpesaSettings?.autoVerifyEnabled ? 'Auto-Verify On' : 'Manual Verification'}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-[#0A1C3F] mb-1">Receiving option</label>
+              <GlassSelect
+                value={mpesaMode}
+                onChange={(val) => setMpesaMode(val as 'none' | 'till' | 'paybill' | 'both')}
+                ariaLabel="M-Pesa receiving option"
+                size="sm"
+                options={[
+                  { value: 'none', label: 'Not configured yet' },
+                  { value: 'till', label: 'Buy Goods Till Number' },
+                  { value: 'paybill', label: 'Paybill Number' },
+                  { value: 'both', label: 'Both Till & Paybill' },
+                ]}
+              />
+            </div>
+            {(mpesaMode === 'till' || mpesaMode === 'both') && (
+              <div>
+                <label className="block font-semibold text-[#0A1C3F] mb-1">Till Number</label>
+                <input
+                  value={tillNumber}
+                  onChange={(e) => setTillNumber(e.target.value)}
+                  placeholder="e.g. 5210482"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white/90 text-[#0A1C3F]"
+                />
+              </div>
+            )}
+            {(mpesaMode === 'paybill' || mpesaMode === 'both') && (
+              <>
+                <div>
+                  <label className="block font-semibold text-[#0A1C3F] mb-1">Paybill Number</label>
+                  <input
+                    value={paybillNumber}
+                    onChange={(e) => setPaybillNumber(e.target.value)}
+                    placeholder="e.g. 247247"
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white/90 text-[#0A1C3F]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#0A1C3F] mb-1">Account Prefix (optional)</label>
+                  <input
+                    value={paybillAccountPrefix}
+                    onChange={(e) => setPaybillAccountPrefix(e.target.value)}
+                    placeholder="e.g. DP"
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white/90 text-[#0A1C3F]"
+                  />
+                </div>
+              </>
+            )}
+            {mpesaMode !== 'none' && (
+              <div>
+                <label className="block font-semibold text-[#0A1C3F] mb-1">Account Display Name</label>
+                <input
+                  value={mpesaAccountName}
+                  onChange={(e) => setMpesaAccountName(e.target.value)}
+                  placeholder={businessName || 'Your Business Name'}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white/90 text-[#0A1C3F]"
+                />
+              </div>
+            )}
+            <label className="sm:col-span-2 flex items-start gap-2 cursor-pointer text-[0.6875rem] text-slate-700">
+              <input
+                type="checkbox"
+                checked={externalRiderAdvanceRequired}
+                onChange={(e) => setExternalRiderAdvanceRequired(e.target.checked)}
+                className="mt-0.5 rounded shrink-0"
+              />
+              <span>Require verified advance payment to this business account before dispatching an external rider.</span>
+            </label>
+          </div>
+          <p className="text-[0.6875rem] text-slate-600">
+            Typed M-Pesa references are always marked <strong>Awaiting Verification</strong> until confirmed by your business or a connected M-Pesa API.
+          </p>
         </div>
       </form>
     </ModalSheet>

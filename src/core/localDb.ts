@@ -17,6 +17,7 @@ import {
   type DeliveryCommunicationLog,
   type DepotLocation,
   type Expense,
+  type ExternalDeliveryOffer,
   type InventoryMovement,
   type OfflineDbEntityKey,
   type Order,
@@ -155,10 +156,15 @@ interface DeliverPinDB extends DBSchema {
     value: DeliveryCollectionRecord;
     indexes: { 'by-business': string; 'by-delivery': string; 'by-order': string };
   };
+  externalOffers: {
+    key: string;
+    value: ExternalDeliveryOffer;
+    indexes: { 'by-business': string; 'by-delivery': string; 'by-rider': string };
+  };
 }
 
 const DB_NAME = 'deliverpin_local_v3';
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 
 let dbPromise: Promise<IDBPDatabase<DeliverPinDB>> | null = null;
 
@@ -298,6 +304,13 @@ function getDb(): Promise<IDBPDatabase<DeliverPinDB>> {
           store.createIndex('by-business', 'businessId');
           store.createIndex('by-delivery', 'deliveryId');
           store.createIndex('by-order', 'orderId');
+        }
+        // --- v6 Store: Privacy-safe External Rider Delivery Offers ---
+        if (!db.objectStoreNames.contains('externalOffers')) {
+          const store = db.createObjectStore('externalOffers', { keyPath: 'id' });
+          store.createIndex('by-business', 'businessId');
+          store.createIndex('by-delivery', 'deliveryId');
+          store.createIndex('by-rider', 'externalRiderUid');
         }
       },
     });
@@ -1108,6 +1121,34 @@ export const localDb = {
     for (const col of collections) {
       await tx.objectStore('deliveryCollections').put(col);
     }
+    await tx.done;
+  },
+
+  // --- External Rider Delivery Offers ---
+  async listExternalOffersByBusiness(businessId: string): Promise<ExternalDeliveryOffer[]> {
+    const db = await getDb();
+    const rows = await db.getAllFromIndex('externalOffers', 'by-business', businessId);
+    return rows.sort((a, b) => b.createdAt - a.createdAt);
+  },
+  async listExternalOffersByDelivery(deliveryId: string): Promise<ExternalDeliveryOffer[]> {
+    const db = await getDb();
+    const rows = await db.getAllFromIndex('externalOffers', 'by-delivery', deliveryId);
+    return rows.sort((a, b) => b.createdAt - a.createdAt);
+  },
+  async listExternalOffersForRider(riderUid: string): Promise<ExternalDeliveryOffer[]> {
+    const db = await getDb();
+    const rows = await db.getAllFromIndex('externalOffers', 'by-rider', riderUid);
+    return rows.sort((a, b) => b.createdAt - a.createdAt);
+  },
+  async putExternalOffer(offer: ExternalDeliveryOffer): Promise<void> {
+    const db = await getDb();
+    await db.put('externalOffers', offer);
+  },
+  async putExternalOffersBatch(rows: ExternalDeliveryOffer[]): Promise<void> {
+    if (rows.length === 0) return;
+    const db = await getDb();
+    const tx = db.transaction('externalOffers', 'readwrite');
+    for (const r of rows) await tx.objectStore('externalOffers').put(r);
     await tx.done;
   },
 

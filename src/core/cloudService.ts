@@ -34,6 +34,8 @@ import {
   type DeliveryDispatch,
   type DeliveryOutcome,
   type DispatchAuditEvent,
+  type ExternalDeliveryOffer,
+  type ExternalRiderProfile,
   type InventoryMovement,
   type InvitationAuditEvent,
   type InvitationPreview,
@@ -52,6 +54,14 @@ import {
   deliveryCollectionToPaymentRecord,
   getDeterministicSaleIdForOrder,
 } from './orderConversion';
+import {
+  assertValidDeliveryTransition,
+  buildAcceptedExternalDestination,
+  buildExternalDeliveryOffer,
+  DELIVERY_STATUS_LABELS,
+  evaluateExternalDispatchGate,
+  getRevokedAssigneeOnReassign,
+} from './deliveryWorkflow';
 import {
   formatInviteRoleLabel,
   generateInviteCodePair,
@@ -1070,14 +1080,21 @@ export async function assignDeliveryOwnerSelf(
   delivery: Delivery,
   owner: { uid: string; name: string }
 ): Promise<Delivery> {
+  assertValidDeliveryTransition(delivery, 'accepted');
   const now = Date.now();
+  const prevAssignee = getRevokedAssigneeOnReassign(delivery, owner.uid);
   const updated: Delivery = {
     ...delivery,
     status: 'accepted',
     assignmentMode: 'owner_self',
+    riderRelation: 'owner_self',
     assignedToUid: owner.uid,
     assignedToName: owner.name,
     assignedToRole: 'owner',
+    externalRiderUid: null,
+    externalOfferId: null,
+    requiresAdvancePayment: false,
+    dispatchBlockedReason: null,
     activeDispatchId: null,
     acceptedAt: now,
     updatedAt: now,
@@ -1109,11 +1126,18 @@ export async function assignDeliveryOwnerSelf(
   };
   try {
     const batch = writeBatch(db);
-    // Release any previous rider or open broadcast dispatch when reassigning
+    // Release any previous rider, open broadcast dispatch, or external offer when reassigning
     if (delivery.activeDispatchId) {
       batch.update(doc(db, `businesses/${delivery.businessId}/dispatches`, delivery.activeDispatchId), {
         status: 'cancelled',
       });
+    }
+    if (delivery.externalOfferId) {
+      batch.set(
+        doc(db, 'deliveryOffers', delivery.externalOfferId),
+        { status: 'cancelled', updatedAt: now, acceptedDestination: null },
+        { merge: true }
+      );
     }
     if (delivery.assignedToRole === 'rider' && delivery.assignedToUid && delivery.assignedToUid !== owner.uid) {
       batch.set(
@@ -1126,6 +1150,19 @@ export async function assignDeliveryOwnerSelf(
     batch.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
     batch.set(doc(db, `businesses/${delivery.businessId}/auditEvents`, audit.id), audit);
     await batch.commit();
+    if (prevAssignee) {
+      void emitBusinessNotificationEvent({
+        businessId: delivery.businessId,
+        actorUid: owner.uid,
+        type: 'delivery_reassigned',
+        title: `Delivery ${delivery.deliveryNumber} reassigned`,
+        body: 'This delivery has been reassigned.',
+        previousAssignedToUid: prevAssignee,
+        assignedToUid: owner.uid,
+        deliveryId: delivery.id,
+        entityRef: delivery.deliveryNumber,
+      });
+    }
     return updated;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `businesses/${delivery.businessId}/deliveries/${delivery.id}`);
@@ -1139,20 +1176,24 @@ export async function assignDeliverySpecificRider(
   actor: { uid: string; name: string },
   isReassign = false
 ): Promise<Delivery> {
+  assertValidDeliveryTransition(delivery, 'assigned');
   const now = Date.now();
+  const prevAssignee = getRevokedAssigneeOnReassign(delivery, rider.uid);
   const deliveryRef = doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id);
   const memberRef = doc(db, `businesses/${delivery.businessId}/members`, rider.uid);
   const availRef = doc(db, `businesses/${delivery.businessId}/riderAvailability`, rider.uid);
 
   try {
-    return await runTransaction(db, async (tx) => {
+    const updated = await runTransaction(db, async (tx) => {
       const mSnap = await tx.get(memberRef);
-      if (!mSnap.exists()) throw new Error('Selected rider does not belong to this business.');
+      if (!mSnap.exists()) throw new Error('Selected member does not belong to this business.');
       const member = mSnap.data() as BusinessMembership;
-      const canRide =
-        member.role === 'rider' || (member.role === 'staff' && Boolean(member.hasRiderAccess));
-      if (member.status !== 'active' || member.removedAt || !canRide) {
-        throw new Error('Selected rider is inactive or lacks Rider permissions.');
+      const eligible =
+        member.status === 'active' &&
+        !member.removedAt &&
+        (member.role === 'rider' || member.role === 'staff');
+      if (!eligible) {
+        throw new Error('Selected team member is inactive or unauthorized.');
       }
       const aSnap = await tx.get(availRef);
       const avail = aSnap.exists() ? (aSnap.data() as RiderAvailability) : undefined;
@@ -1160,11 +1201,18 @@ export async function assignDeliverySpecificRider(
         throw new Error(`${rider.name} already has an active delivery.`);
       }
 
-      // Close any open broadcast dispatch and release previous rider if different
+      // Close any open broadcast dispatch, revoke previous external offer, and release previous rider
       if (delivery.activeDispatchId) {
         tx.update(doc(db, `businesses/${delivery.businessId}/dispatches`, delivery.activeDispatchId), {
           status: 'cancelled',
         });
+      }
+      if (delivery.externalOfferId) {
+        tx.set(
+          doc(db, 'deliveryOffers', delivery.externalOfferId),
+          { status: 'cancelled', updatedAt: now, acceptedDestination: null },
+          { merge: true }
+        );
       }
       if (delivery.assignedToRole === 'rider' && delivery.assignedToUid && delivery.assignedToUid !== rider.uid) {
         tx.set(
@@ -1174,33 +1222,42 @@ export async function assignDeliverySpecificRider(
         );
       }
 
-      const updated: Delivery = {
+      const next: Delivery = {
         ...delivery,
         status: 'assigned',
         assignmentMode: 'specific_rider',
+        riderRelation: 'internal_member',
         assignedToUid: rider.uid,
         assignedToName: rider.name,
-        assignedToRole: 'rider',
+        assignedToRole: member.role,
+        externalRiderUid: null,
+        externalOfferId: null,
+        requiresAdvancePayment: false,
+        dispatchBlockedReason: null,
         activeDispatchId: null,
         acceptedAt: null,
         startedAt: null,
         updatedAt: now,
         version: (delivery.version || 1) + 1,
       };
-      tx.set(deliveryRef, updated, { merge: true });
-      tx.set(availRef, { state: 'busy', activeDeliveryId: delivery.id, updatedAt: now }, { merge: true });
+      tx.set(deliveryRef, next, { merge: true });
+      if (member.role === 'rider' || member.hasRiderAccess) {
+        tx.set(availRef, { state: 'busy', activeDeliveryId: delivery.id, updatedAt: now }, { merge: true });
+      }
 
       const history: DeliveryAssignmentHistory = {
         id: generateId('ah'),
         businessId: delivery.businessId,
         deliveryId: delivery.id,
-        action: isReassign ? 'reassigned' : 'assigned',
+        action: isReassign || Boolean(prevAssignee) ? 'reassigned' : 'assigned',
         mode: 'specific_rider',
         actorUid: actor.uid,
         actorName: actor.name,
         assigneeUid: rider.uid,
         assigneeName: rider.name,
-        reason: isReassign ? 'Reassigned directly to rider.' : 'Assigned directly to rider.',
+        reason: isReassign || Boolean(prevAssignee)
+          ? 'Reassigned to internal business member. Previous assignee access revoked.'
+          : 'Assigned to internal business member. Acceptance required.',
         timestamp: now,
       };
       tx.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
@@ -1209,17 +1266,31 @@ export async function assignDeliverySpecificRider(
         id: generateId('ntf'),
         businessId: delivery.businessId,
         targetUid: rider.uid,
-        type: isReassign ? 'delivery_reassigned' : 'delivery_assigned',
+        type: isReassign || Boolean(prevAssignee) ? 'delivery_reassigned' : 'delivery_assigned',
         title: `Delivery ${delivery.deliveryNumber} assigned`,
-        body: `Customer: ${delivery.customerName}`,
+        body: `Open DeliverPin to review and accept delivery ${delivery.deliveryNumber}.`,
         deliveryId: delivery.id,
         read: false,
         createdAt: now,
       };
       tx.set(doc(db, `businesses/${delivery.businessId}/notifications`, notif.id), notif);
 
-      return updated;
+      return next;
     });
+
+    void emitBusinessNotificationEvent({
+      businessId: delivery.businessId,
+      actorUid: actor.uid,
+      type: isReassign || Boolean(prevAssignee) ? 'delivery_reassigned' : 'delivery_assigned',
+      title: `Delivery ${delivery.deliveryNumber} assigned`,
+      body: `Please review and accept ${delivery.deliveryNumber}.`,
+      assignedToUid: rider.uid,
+      previousAssignedToUid: prevAssignee,
+      targetUids: [rider.uid],
+      deliveryId: delivery.id,
+      entityRef: delivery.deliveryNumber,
+    });
+    return updated;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `businesses/${delivery.businessId}/deliveries/${delivery.id}`);
     throw error;
@@ -1640,7 +1711,15 @@ export async function cancelDelivery(
 
 export async function updateRiderDeliveryProgress(
   delivery: Delivery,
-  nextStatus: 'accepted' | 'in_progress' | 'completed' | 'cancelled',
+  nextStatus:
+    | 'accepted'
+    | 'in_progress'
+    | 'arrived'
+    | 'handover_confirmed'
+    | 'payment_pending_verification'
+    | 'completed'
+    | 'failed'
+    | 'cancelled',
   actor: { uid: string; name: string },
   notes?: string,
   recipientConfirmationName?: string
@@ -1653,14 +1732,25 @@ export async function updateRiderDeliveryProgress(
   if (nextStatus === 'in_progress' && delivery.status === 'in_progress' && delivery.startedAt) {
     return delivery;
   }
-  if (delivery.status === 'completed' || delivery.status === 'cancelled') {
-    throw new Error(`Delivery ${delivery.deliveryNumber} is already ${delivery.status}.`);
+  assertValidDeliveryTransition(delivery, nextStatus, {
+    allowUnacceptedStartForOwnerSelf: true,
+  });
+  if (nextStatus === 'in_progress') {
+    const gate = evaluateExternalDispatchGate(delivery);
+    if (!gate.allowed) {
+      throw new Error(gate.reason || 'Advance payment must be verified before external rider dispatch.');
+    }
   }
   const updated: Delivery = {
     ...delivery,
     status: nextStatus,
     acceptedAt: nextStatus === 'accepted' ? (delivery.acceptedAt || now) : delivery.acceptedAt,
     startedAt: nextStatus === 'in_progress' ? (delivery.startedAt || now) : delivery.startedAt,
+    gpsArrivalAt: nextStatus === 'arrived' ? (delivery.gpsArrivalAt || now) : delivery.gpsArrivalAt,
+    handoverConfirmedAt:
+      nextStatus === 'handover_confirmed'
+        ? (delivery.handoverConfirmedAt || now)
+        : delivery.handoverConfirmedAt,
     completedAt: nextStatus === 'completed' ? (delivery.completedAt || now) : delivery.completedAt,
     completionNotes: notes !== undefined ? clampString(notes, LIMITS.NOTES_MAX) : delivery.completionNotes,
     recipientConfirmationName:
@@ -1674,7 +1764,7 @@ export async function updateRiderDeliveryProgress(
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), updated, { merge: true });
-    if (nextStatus === 'completed' || nextStatus === 'cancelled') {
+    if (nextStatus === 'completed' || nextStatus === 'cancelled' || nextStatus === 'failed') {
       if (delivery.assignedToRole === 'rider' && delivery.assignedToUid) {
         batch.set(
           doc(db, `businesses/${delivery.businessId}/riderAvailability`, delivery.assignedToUid),
@@ -1683,28 +1773,72 @@ export async function updateRiderDeliveryProgress(
         );
       }
     }
+    const historyAction: DeliveryAssignmentHistory['action'] =
+      nextStatus === 'in_progress'
+        ? 'started'
+        : nextStatus === 'arrived'
+          ? 'arrived'
+          : nextStatus === 'handover_confirmed'
+            ? 'handover_confirmed'
+            : nextStatus === 'payment_pending_verification'
+              ? 'payment_submitted'
+              : nextStatus === 'completed'
+                ? 'completed'
+                : nextStatus === 'failed'
+                  ? 'failed'
+                  : nextStatus === 'cancelled'
+                    ? 'cancelled'
+                    : 'accepted';
     const history: DeliveryAssignmentHistory = {
       id: generateId('ah'),
       businessId: delivery.businessId,
       deliveryId: delivery.id,
-      action:
-        nextStatus === 'in_progress'
-          ? 'started'
-          : nextStatus === 'completed'
-            ? 'completed'
-            : nextStatus === 'cancelled'
-              ? 'cancelled'
-              : 'accepted',
+      action: historyAction,
       mode: delivery.assignmentMode,
       actorUid: actor.uid,
       actorName: actor.name,
       assigneeUid: delivery.assignedToUid,
       assigneeName: delivery.assignedToName,
-      reason: clampString(notes, 200) || `Status updated to ${nextStatus.replace('_', ' ')}.`,
+      reason: clampString(notes, 200) || `Status updated to ${DELIVERY_STATUS_LABELS[nextStatus]}.`,
       timestamp: now,
     };
     batch.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
     await batch.commit();
+
+    if (nextStatus === 'accepted') {
+      void emitBusinessNotificationEvent({
+        businessId: delivery.businessId,
+        actorUid: actor.uid,
+        type: 'delivery_accepted',
+        title: `${actor.name} accepted ${delivery.deliveryNumber}`,
+        body: `Ready to start delivery ${delivery.deliveryNumber}.`,
+        deliveryId: delivery.id,
+        assignedToUid: actor.uid,
+        entityRef: delivery.deliveryNumber,
+      });
+    } else if (nextStatus === 'in_progress') {
+      void emitBusinessNotificationEvent({
+        businessId: delivery.businessId,
+        actorUid: actor.uid,
+        type: 'delivery_started',
+        title: `Delivery ${delivery.deliveryNumber} started`,
+        body: `${actor.name} is now in transit.`,
+        deliveryId: delivery.id,
+        assignedToUid: actor.uid,
+        entityRef: delivery.deliveryNumber,
+      });
+    } else if (nextStatus === 'failed') {
+      void emitBusinessNotificationEvent({
+        businessId: delivery.businessId,
+        actorUid: actor.uid,
+        type: 'handover_failed',
+        title: `Delivery ${delivery.deliveryNumber} failed`,
+        body: clampString(notes, 120) || 'Delivery could not be completed.',
+        deliveryId: delivery.id,
+        assignedToUid: actor.uid,
+        entityRef: delivery.deliveryNumber,
+      });
+    }
     return updated;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `businesses/${delivery.businessId}/deliveries/${delivery.id}`);
@@ -1725,11 +1859,16 @@ export async function saveDeliveryGpsArrival(
 ): Promise<Delivery> {
   // Idempotent: never overwrite first confirmed arrival timestamp
   if (delivery.gpsArrivalAt) return delivery;
-  if (delivery.status === 'completed' || delivery.status === 'cancelled') return delivery;
+  if (delivery.status === 'completed' || delivery.status === 'cancelled' || delivery.status === 'failed') {
+    return delivery;
+  }
 
   const now = Date.now();
+  // Never auto-complete on GPS arrival — move only to explicit 'arrived' stage when in transit
+  const nextStatus = delivery.status === 'in_progress' ? 'arrived' : delivery.status;
   const updated: Delivery = {
     ...delivery,
+    status: nextStatus,
     arrivalRadiusMeters: arrival.radiusMeters,
     gpsArrivalAt: arrival.arrivedAt,
     gpsArrivalLat: arrival.latitude,
@@ -1746,6 +1885,7 @@ export async function saveDeliveryGpsArrival(
 
   try {
     await updateDoc(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), {
+      status: updated.status,
       arrivalRadiusMeters: arrival.radiusMeters,
       gpsArrivalAt: arrival.arrivedAt,
       gpsArrivalLat: arrival.latitude,
@@ -1755,6 +1895,17 @@ export async function saveDeliveryGpsArrival(
       updatedAt: now,
       version: updated.version,
     });
+    void emitBusinessNotificationEvent({
+      businessId: delivery.businessId,
+      actorUid: delivery.assignedToUid || delivery.createdBy,
+      type: 'delivery_arrived',
+      title: `Arrival detected (${delivery.deliveryNumber})`,
+      body: 'Rider arrived near the delivery stop. Confirm handover to proceed.',
+      deliveryId: delivery.id,
+      assignedToUid: delivery.assignedToUid,
+      entityRef: delivery.deliveryNumber,
+      dedupeKey: `arr_${delivery.id}`,
+    });
   } catch {
     // Non-fatal; arrival state remains preserved locally on device
   }
@@ -1763,8 +1914,10 @@ export async function saveDeliveryGpsArrival(
 
 /**
  * Submits a rider's handover confirmation & append-only delivery collection records.
- * STRICT SECURITY BOUNDARY: Never writes to /orders, /sales, or /customers!
- * Sets collectionPendingReconciliation = true so Owner/Staff reconciles into Order/Sale/Customer balance.
+ * STRICT SECURITY BOUNDARY:
+ *  - Never writes to /orders, /sales, or /customers!
+ *  - External riders cannot record cash collection custody of business money.
+ *  - Sets collectionPendingReconciliation = true so Owner/Staff reconciles & verifies.
  */
 export async function submitRiderDeliveryCompletionWithCollection(input: {
   delivery: Delivery;
@@ -1777,11 +1930,19 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
   handoverConfirmedAt: number;
 }): Promise<{ updatedDelivery: Delivery; synced: boolean }> {
   const { delivery, actor, deliveryOutcome, collectionOutcome, collections } = input;
-  if (delivery.assignedToUid !== actor.uid) {
+  if (delivery.assignedToUid !== actor.uid && delivery.externalRiderUid !== actor.uid) {
     throw new Error('You can only complete or record collections for deliveries assigned to you.');
   }
   if (delivery.status === 'completed' || delivery.status === 'cancelled') {
     throw new Error(`Delivery ${delivery.deliveryNumber} is already ${delivery.status}.`);
+  }
+  const isExternalRider =
+    delivery.riderRelation === 'external_rider' || delivery.assignmentMode === 'external_rider';
+  if (isExternalRider) {
+    const hasCashCollection = collections.some((c) => c.method === 'cash' && c.amountMinor > 0);
+    if (hasCashCollection) {
+      throw new Error('Independent riders cannot collect or hold cash for business orders.');
+    }
   }
 
   const now = Date.now();
@@ -1790,15 +1951,26 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
     (sum, c) => sum + (Number.isFinite(c.amountMinor) && c.amountMinor > 0 ? Math.round(c.amountMinor) : 0),
     0
   );
+  const hasAwaitingVerification =
+    collectionOutcome === 'awaiting_verification' ||
+    collections.some((c) => c.verificationStatus === 'awaiting_verification' || (c.method === 'mpesa' && c.amountMinor > 0));
+  const nextStatus: Delivery['status'] = !isCompleted
+    ? 'failed'
+    : hasAwaitingVerification || (collectedTotalMinor > 0 && collectionOutcome !== 'already_paid')
+      ? 'payment_pending_verification'
+      : 'completed';
 
   const updatedDelivery: Delivery = {
     ...delivery,
-    status: isCompleted ? 'completed' : 'cancelled',
-    completedAt: isCompleted ? now : delivery.completedAt,
+    status: nextStatus,
+    completedAt: nextStatus === 'completed' ? now : delivery.completedAt,
     handoverConfirmedAt: input.handoverConfirmedAt,
     deliveryOutcome,
     collectionOutcome,
     collectedTotalMinor,
+    paymentVerificationStatus: hasAwaitingVerification
+      ? 'awaiting_verification'
+      : delivery.paymentVerificationStatus,
     collectionPendingReconciliation: Boolean(delivery.orderId) && (isCompleted || collectedTotalMinor > 0),
     recipientConfirmationName: clampString(input.recipientConfirmationName, LIMITS.NAME_MAX),
     completionNotes: clampString(input.completionNotes, LIMITS.NOTES_MAX),
@@ -1819,6 +1991,7 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
       deliveryOutcome: updatedDelivery.deliveryOutcome,
       collectionOutcome: updatedDelivery.collectionOutcome,
       collectedTotalMinor: updatedDelivery.collectedTotalMinor,
+      paymentVerificationStatus: updatedDelivery.paymentVerificationStatus || 'unverified',
       collectionPendingReconciliation: updatedDelivery.collectionPendingReconciliation,
       recipientConfirmationName: updatedDelivery.recipientConfirmationName,
       completionNotes: updatedDelivery.completionNotes,
@@ -1836,6 +2009,7 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
         recordedBy: actor.uid,
         recordedByName: actor.name,
         verificationType: 'manual',
+        verificationStatus: col.verificationStatus || 'awaiting_verification',
       });
     }
 
@@ -1851,7 +2025,7 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
       id: generateId('ah'),
       businessId: delivery.businessId,
       deliveryId: delivery.id,
-      action: isCompleted ? 'completed' : 'cancelled',
+      action: isCompleted ? 'handover_confirmed' : 'failed',
       mode: delivery.assignmentMode,
       actorUid: actor.uid,
       actorName: actor.name,
@@ -1866,6 +2040,27 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
     };
     batch.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
     await batch.commit();
+
+    void emitBusinessNotificationEvent({
+      businessId: delivery.businessId,
+      actorUid: actor.uid,
+      type: isCompleted
+        ? updatedDelivery.collectionPendingReconciliation
+          ? 'reconciliation_required'
+          : 'handover_completed'
+        : 'handover_failed',
+      title: isCompleted
+        ? `Handover recorded (${delivery.deliveryNumber})`
+        : `Delivery failed (${delivery.deliveryNumber})`,
+      body: isCompleted
+        ? hasAwaitingVerification
+          ? 'Payment is awaiting business verification and reconciliation.'
+          : 'Handover confirmed. Ready to review and convert to a sale.'
+        : 'Delivery could not be completed. Review details in Deliveries.',
+      deliveryId: delivery.id,
+      assignedToUid: delivery.assignedToUid,
+      entityRef: delivery.deliveryNumber,
+    });
     return { updatedDelivery, synced: true };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -1875,6 +2070,231 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
     }
     return { updatedDelivery, synced: false };
   }
+}
+
+// --- External (Independent) Rider Registry & Privacy-Safe Offer Helpers ---
+
+export async function fetchAvailableExternalRiders(): Promise<ExternalRiderProfile[]> {
+  try {
+    const q = query(
+      collection(db, 'externalRiders'),
+      where('verified', '==', true),
+      where('availabilityState', '==', 'available'),
+      limit(50)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as ExternalRiderProfile);
+  } catch {
+    return [];
+  }
+}
+
+export async function saveMyExternalRiderProfile(profile: ExternalRiderProfile): Promise<void> {
+  if (!profile.uid) throw new Error('Signed-in user required.');
+  await setDoc(
+    doc(db, 'externalRiders', profile.uid),
+    {
+      uid: profile.uid,
+      displayName: clampString(profile.displayName, LIMITS.NAME_MAX),
+      vehicleType: profile.vehicleType,
+      serviceAreas: profile.serviceAreas.map((s) => clampString(s, 60)).filter(Boolean).slice(0, 10),
+      baseDeliveryFeeMinor: Math.max(0, Math.round(profile.baseDeliveryFeeMinor || 0)),
+      availabilityState: profile.availabilityState,
+      updatedAt: Date.now(),
+    },
+    { merge: true }
+  );
+}
+
+export async function createExternalDeliveryOffer(input: {
+  delivery: Delivery;
+  businessName: string;
+  rider: ExternalRiderProfile;
+  deliveryFeeMinor: number;
+  advancePaymentVerified: boolean;
+  expirySeconds?: number;
+  actor: { uid: string; name: string };
+}): Promise<{ delivery: Delivery; offer: ExternalDeliveryOffer }> {
+  if (!input.rider.verified) {
+    throw new Error('Only verified independent riders can receive external delivery offers.');
+  }
+  assertValidDeliveryTransition(input.delivery, 'offered');
+  const now = Date.now();
+  const prevAssignee = getRevokedAssigneeOnReassign(input.delivery, input.rider.uid);
+  const offer = buildExternalDeliveryOffer({
+    delivery: { ...input.delivery, advancePaymentVerified: input.advancePaymentVerified },
+    businessName: input.businessName,
+    rider: input.rider,
+    deliveryFeeMinor: input.deliveryFeeMinor,
+    expirySeconds: input.expirySeconds,
+    actor: input.actor,
+    nowMs: now,
+  });
+
+  const updatedDelivery: Delivery = {
+    ...input.delivery,
+    status: 'offered',
+    assignmentMode: 'external_rider',
+    riderRelation: 'external_rider',
+    assignedToUid: null,
+    assignedToName: input.rider.displayName,
+    assignedToRole: null,
+    externalRiderUid: input.rider.uid,
+    externalOfferId: offer.id,
+    deliveryFeeMinor: offer.deliveryFeeMinor,
+    requiresAdvancePayment: true,
+    advancePaymentVerified: input.advancePaymentVerified,
+    dispatchBlockedReason: input.advancePaymentVerified
+      ? null
+      : 'Advance payment directly to the business M-Pesa Till/Paybill must be verified before dispatch.',
+    activeDispatchId: null,
+    acceptedAt: null,
+    startedAt: null,
+    updatedAt: now,
+    version: (input.delivery.version || 1) + 1,
+  };
+
+  if (navigator.onLine) {
+    const batch = writeBatch(db);
+    if (input.delivery.activeDispatchId) {
+      batch.update(doc(db, `businesses/${input.delivery.businessId}/dispatches`, input.delivery.activeDispatchId), {
+        status: 'cancelled',
+      });
+    }
+    if (input.delivery.externalOfferId && input.delivery.externalOfferId !== offer.id) {
+      batch.set(
+        doc(db, 'deliveryOffers', input.delivery.externalOfferId),
+        { status: 'cancelled', updatedAt: now, acceptedDestination: null },
+        { merge: true }
+      );
+    }
+    batch.set(doc(db, 'deliveryOffers', offer.id), offer);
+    batch.set(doc(db, `businesses/${input.delivery.businessId}/deliveries`, input.delivery.id), updatedDelivery, {
+      merge: true,
+    });
+    const history: DeliveryAssignmentHistory = {
+      id: generateId('ah'),
+      businessId: input.delivery.businessId,
+      deliveryId: input.delivery.id,
+      action: 'offered',
+      mode: 'external_rider',
+      actorUid: input.actor.uid,
+      actorName: input.actor.name,
+      assigneeUid: input.rider.uid,
+      assigneeName: input.rider.displayName,
+      reason: `Sent external delivery offer to ${input.rider.displayName}. Fee: ${(offer.deliveryFeeMinor / 100).toFixed(2)}.`,
+      timestamp: now,
+    };
+    batch.set(doc(db, `businesses/${input.delivery.businessId}/assignmentHistory`, history.id), history);
+    await batch.commit();
+
+    void emitBusinessNotificationEvent({
+      businessId: input.delivery.businessId,
+      actorUid: input.actor.uid,
+      type: 'delivery_offered',
+      title: `Delivery offer sent (${input.delivery.deliveryNumber})`,
+      body: `Offer sent to independent rider ${input.rider.displayName}.`,
+      deliveryId: input.delivery.id,
+      previousAssignedToUid: prevAssignee,
+      targetUids: [input.rider.uid],
+      entityRef: input.delivery.deliveryNumber,
+    });
+  }
+
+  return { delivery: updatedDelivery, offer };
+}
+
+export async function respondToExternalOfferAtomic(input: {
+  offerId: string;
+  rider: { uid: string; name: string };
+  decision: 'accept' | 'decline';
+}): Promise<{ status: ExternalDeliveryOffer['status']; offer: ExternalDeliveryOffer | null }> {
+  if (!navigator.onLine) {
+    throw new Error('Responding to a delivery offer requires an active connection.');
+  }
+  const offerRef = doc(db, 'deliveryOffers', input.offerId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(offerRef);
+    if (!snap.exists()) return { status: 'cancelled' as const, offer: null };
+    const offer = snap.data() as ExternalDeliveryOffer;
+    if (offer.externalRiderUid !== input.rider.uid) {
+      throw new Error('This offer is not addressed to your account.');
+    }
+    const now = Date.now();
+    if (offer.status === 'offered' && now > offer.expiresAt) {
+      tx.update(offerRef, { status: 'expired', respondedAt: now, updatedAt: now });
+      return { status: 'expired' as const, offer: { ...offer, status: 'expired', respondedAt: now, updatedAt: now } };
+    }
+    if (offer.status !== 'offered') {
+      return { status: offer.status, offer };
+    }
+
+    const delRef = doc(db, `businesses/${offer.businessId}/deliveries`, offer.deliveryId);
+    if (input.decision === 'decline') {
+      const updatedOffer: ExternalDeliveryOffer = {
+        ...offer,
+        status: 'declined',
+        respondedAt: now,
+        updatedAt: now,
+        acceptedDestination: null,
+      };
+      tx.update(offerRef, { status: 'declined', respondedAt: now, updatedAt: now });
+      tx.update(delRef, {
+        status: 'unassigned',
+        externalRiderUid: null,
+        externalOfferId: null,
+        updatedAt: now,
+      });
+      void emitBusinessNotificationEvent({
+        businessId: offer.businessId,
+        actorUid: input.rider.uid,
+        type: 'delivery_declined',
+        title: `External offer declined (${offer.deliveryNumber})`,
+        body: `${input.rider.name} declined. Choose another delivery person.`,
+        deliveryId: offer.deliveryId,
+        entityRef: offer.deliveryNumber,
+      });
+      return { status: 'declined' as const, offer: updatedOffer };
+    }
+
+    const delSnap = await tx.get(delRef);
+    const delData = delSnap.exists() ? (delSnap.data() as Delivery) : null;
+    const acceptedDestination = delData ? buildAcceptedExternalDestination(delData) : null;
+    const updatedOffer: ExternalDeliveryOffer = {
+      ...offer,
+      status: 'accepted',
+      respondedAt: now,
+      updatedAt: now,
+      acceptedDestination,
+    };
+    tx.update(offerRef, {
+      status: 'accepted',
+      respondedAt: now,
+      updatedAt: now,
+      acceptedDestination,
+    });
+    if (delData && delData.externalOfferId === offer.id) {
+      tx.update(delRef, {
+        status: 'accepted',
+        assignedToUid: input.rider.uid,
+        assignedToName: input.rider.name,
+        acceptedAt: now,
+        updatedAt: now,
+        version: (delData.version || 1) + 1,
+      });
+    }
+    void emitBusinessNotificationEvent({
+      businessId: offer.businessId,
+      actorUid: input.rider.uid,
+      type: 'delivery_accepted',
+      title: `External rider accepted ${offer.deliveryNumber}`,
+      body: `${input.rider.name} accepted your delivery offer.`,
+      deliveryId: offer.deliveryId,
+      assignedToUid: input.rider.uid,
+      entityRef: offer.deliveryNumber,
+    });
+    return { status: 'accepted' as const, offer: updatedOffer };
+  });
 }
 
 export async function fetchDeliveryCollectionsForBusiness(

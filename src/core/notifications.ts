@@ -212,10 +212,12 @@ export function getNotificationEventCategory(
     case 'order_assigned':
       return 'new_orders';
     case 'delivery_request':
+    case 'delivery_offered':
     case 'delivery_assigned':
     case 'delivery_reassigned':
       return 'delivery_assignments';
     case 'delivery_accepted':
+    case 'delivery_declined':
     case 'delivery_started':
     case 'handover_completed':
     case 'handover_failed':
@@ -223,8 +225,12 @@ export function getNotificationEventCategory(
     case 'delivery_arrived':
       return 'arrival_alerts';
     case 'payment_recorded':
+    case 'payment_submitted':
+    case 'payment_verified':
+    case 'payment_rejected':
     case 'order_refunded':
       return 'payment_updates';
+    case 'reconciliation_required':
     case 'reconciliation_completed':
     case 'reconciliation_attention':
       return 'reconciliation_updates';
@@ -707,7 +713,9 @@ export function resolveNotificationRoute(
         case 'delivery_arrived':
           return 'delivery_arrival';
         case 'delivery_request':
+        case 'delivery_offered':
         case 'delivery_accepted':
+        case 'delivery_declined':
         case 'delivery_assigned':
         case 'delivery_reassigned':
         case 'delivery_started':
@@ -721,9 +729,14 @@ export function resolveNotificationRoute(
         case 'order_cancelled':
           return 'sales_orders';
         case 'payment_recorded':
+        case 'payment_submitted':
+        case 'payment_verified':
+        case 'payment_rejected':
+          return payload.deliveryId ? 'delivery_detail' : 'sales_orders';
         case 'order_refunded':
         case 'reconciliation_completed':
           return 'sales_sales';
+        case 'reconciliation_required':
         case 'reconciliation_attention':
           return payload.deliveryId ? 'delivery_detail' : 'sales_orders';
         case 'low_stock':

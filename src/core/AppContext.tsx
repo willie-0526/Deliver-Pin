@@ -45,6 +45,7 @@ import {
   normalizeNotificationPreferences,
   syncNotificationPreferencesToHost,
 } from './notifications';
+import { applyHistoricalCostAdjustment } from './financials';
 import {
   applyPaymentRecordIdempotent,
   buildConvertedSaleFromOrder,
@@ -102,6 +103,7 @@ import {
   type OfflineDatabaseStatus,
   type OperationalNotification,
   type Order,
+  type PaymentMethod,
   type PaymentRecord,
   type Product,
   type RiderAvailability,
@@ -254,6 +256,23 @@ interface AppContextValue {
     updatedProducts: Product[]
   ) => Promise<void>;
   saveOrder: (order: Order, customerBalanceDeltaMinor?: number) => Promise<void>;
+  saveOrderWithDelivery: (
+    order: Order,
+    delivery: Delivery,
+    customerBalanceDeltaMinor?: number
+  ) => Promise<{ order: Order; delivery: Delivery }>;
+  verifyOrRejectOrderPayment: (input: {
+    orderId: string;
+    paymentId: string;
+    decision: 'verify' | 'reject';
+    reason?: string;
+  }) => Promise<{ order: Order; delivery: Delivery | null }>;
+  recordExternalRiderFeeExpense: (input: {
+    delivery: Delivery;
+    feeMinor: number;
+    method: PaymentMethod;
+    reference?: string;
+  }) => Promise<{ expense: Expense; delivery: Delivery }>;
   convertOrderToSale: (
     orderId: string,
     options?: { deductInventory?: boolean; markFulfilledNow?: boolean; delivery?: Delivery | null }
@@ -266,6 +285,12 @@ interface AppContextValue {
     saleId: string,
     record: PaymentRecord
   ) => Promise<{ sale: Sale; applied: boolean; alreadyApplied: boolean; overpaymentMinor: number }>;
+  adjustSaleHistoricalCost: (
+    saleId: string,
+    lineItemId: string,
+    newUnitCostMinor: number,
+    reason: string
+  ) => Promise<Sale>;
   cancelOrder: (orderId: string, reason?: string) => Promise<Order>;
   reconcileDeliveryToOrderAndSale: (
     deliveryId: string,
@@ -2213,6 +2238,254 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [workspaceId, user?.uid]
   );
 
+  const saveOrderWithDelivery = useCallback(
+    async (
+      order: Order,
+      delivery: Delivery,
+      customerBalanceDeltaMinor = 0
+    ): Promise<{ order: Order; delivery: Delivery }> => {
+      const bizId = workspaceId;
+      const now = Date.now();
+      const { evaluateOrderPaymentTrust } = await import('./deliveryWorkflow');
+      const trust = evaluateOrderPaymentTrust(order);
+      const orderRecord: Order = {
+        ...order,
+        businessId: bizId,
+        deliveryRequired: true,
+        deliveryId: delivery.id,
+        paymentVerificationStatus: trust.verificationStatus,
+        createdBy: order.createdBy || user?.uid || 'local',
+        updatedAt: now,
+        version: (order.version || 0) + 1,
+      };
+      const deliveryRecord: Delivery = {
+        ...delivery,
+        businessId: bizId,
+        orderId: orderRecord.id,
+        orderNumber: orderRecord.orderNumber,
+        orderTotalMinor: orderRecord.totalMinor,
+        orderAmountPaidMinor: trust.recordedPaidMinor,
+        amountToCollectMinor: trust.balanceDueMinor,
+        advancePaymentVerified: trust.advanceFullyVerified,
+        paymentVerificationStatus: trust.verificationStatus,
+        createdBy: delivery.createdBy || user?.uid || 'local',
+        updatedAt: now,
+        version: (delivery.version || 0) + 1,
+      };
+
+      const updatedCust = await localDb.putOrderWithBalanceAtomic(
+        orderRecord,
+        customerBalanceDeltaMinor,
+        deliveryRecord
+      );
+      setOrders((prev) =>
+        [orderRecord, ...prev.filter((o) => o.id !== orderRecord.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      setDeliveries((prev) =>
+        [deliveryRecord, ...prev.filter((d) => d.id !== deliveryRecord.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      if (updatedCust) {
+        setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
+      }
+      if (bizId !== 'local') {
+        if (updatedCust) {
+          await enqueueBusinessSync(bizId, 'customers', updatedCust.id, updatedCust);
+        }
+        await enqueueBusinessSync(bizId, 'orders', orderRecord.id, orderRecord);
+        await enqueueBusinessSync(bizId, 'deliveries', deliveryRecord.id, deliveryRecord);
+        if (user?.uid && navigator.onLine && (order.version || 0) === 0) {
+          void emitBusinessNotificationEvent({
+            businessId: bizId,
+            actorUid: user.uid,
+            type: 'new_order',
+            dedupeKey: `new_order_${orderRecord.id}`,
+            orderId: orderRecord.id,
+            deliveryId: deliveryRecord.id,
+            entityRef: orderRecord.orderNumber,
+            targetScreen: 'delivery_detail',
+            title: `New Order ${orderRecord.orderNumber}`,
+            body: `Order and linked delivery ${deliveryRecord.deliveryNumber} created.`,
+          });
+        }
+      }
+      return { order: orderRecord, delivery: deliveryRecord };
+    },
+    [workspaceId, user?.uid]
+  );
+
+  const verifyOrRejectOrderPayment = useCallback(
+    async (input: {
+      orderId: string;
+      paymentId: string;
+      decision: 'verify' | 'reject';
+      reason?: string;
+    }): Promise<{ order: Order; delivery: Delivery | null }> => {
+      const canVerify =
+        isOwner ||
+        permissions.canManageSales ||
+        permissions.canManageOrders ||
+        permissions.canViewFinancialReports;
+      if (!canVerify) {
+        throw new Error('Only authorised business owners or managers can verify or reject payments.');
+      }
+      const targetOrder = orders.find((o) => o.id === input.orderId);
+      if (!targetOrder) throw new Error('Order not found.');
+      const now = Date.now();
+      const actorUid = user?.uid || 'local';
+      const actorName = user?.displayName || activeMembership?.displayName || 'Business';
+      const { evaluateOrderPaymentTrust } = await import('./deliveryWorkflow');
+
+      const nextHistory: PaymentRecord[] = (targetOrder.paymentHistory || []).map((p) => {
+        if (p.id !== input.paymentId) return p;
+        if (input.decision === 'verify') {
+          return {
+            ...p,
+            verificationStatus: 'verified',
+            verifiedByUid: actorUid,
+            verifiedByName: actorName,
+            verifiedAt: now,
+            rejectionReason: null,
+          };
+        }
+        return {
+          ...p,
+          verificationStatus: 'rejected',
+          verifiedByUid: actorUid,
+          verifiedByName: actorName,
+          verifiedAt: now,
+          rejectionReason: input.reason?.trim() || 'Could not confirm receipt in business account.',
+        };
+      });
+
+      const prevTrust = evaluateOrderPaymentTrust(targetOrder);
+      const nextTrust = evaluateOrderPaymentTrust({
+        ...targetOrder,
+        paymentHistory: nextHistory,
+      });
+      const updatedOrder: Order = {
+        ...targetOrder,
+        paymentHistory: nextHistory,
+        amountPaidMinor: nextTrust.recordedPaidMinor,
+        paymentStatus: nextTrust.paymentStatus,
+        paymentVerificationStatus: nextTrust.verificationStatus,
+        updatedAt: now,
+        version: (targetOrder.version || 1) + 1,
+      };
+      // Adjust customer balance if rejecting a previously counted payment
+      const balanceDelta = prevTrust.recordedPaidMinor - nextTrust.recordedPaidMinor;
+
+      const linkedDel = targetOrder.deliveryId
+        ? deliveries.find((d) => d.id === targetOrder.deliveryId)
+        : undefined;
+      const updatedDelivery: Delivery | null = linkedDel
+        ? {
+            ...linkedDel,
+            orderAmountPaidMinor: nextTrust.recordedPaidMinor,
+            amountToCollectMinor: nextTrust.balanceDueMinor,
+            advancePaymentVerified: nextTrust.advanceFullyVerified,
+            paymentVerificationStatus: nextTrust.verificationStatus,
+            dispatchBlockedReason:
+              linkedDel.riderRelation === 'external_rider' && !nextTrust.advanceFullyVerified
+                ? 'Advance payment directly to the business M-Pesa Till/Paybill must be verified before dispatch.'
+                : null,
+            updatedAt: now,
+            version: (linkedDel.version || 1) + 1,
+          }
+        : null;
+
+      const updatedCust = await localDb.putOrderWithBalanceAtomic(
+        updatedOrder,
+        balanceDelta,
+        updatedDelivery
+      );
+      setOrders((prev) =>
+        [updatedOrder, ...prev.filter((o) => o.id !== updatedOrder.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      if (updatedDelivery) {
+        setDeliveries((prev) =>
+          [updatedDelivery, ...prev.filter((d) => d.id !== updatedDelivery.id)].sort((a, b) => b.createdAt - a.createdAt)
+        );
+      }
+      if (updatedCust) {
+        setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
+      }
+      if (workspaceId !== 'local') {
+        await enqueueBusinessSync(workspaceId, 'orders', updatedOrder.id, updatedOrder);
+        if (updatedDelivery) {
+          await enqueueBusinessSync(workspaceId, 'deliveries', updatedDelivery.id, updatedDelivery);
+        }
+        if (updatedCust) {
+          await enqueueBusinessSync(workspaceId, 'customers', updatedCust.id, updatedCust);
+        }
+        if (user?.uid && navigator.onLine) {
+          void emitBusinessNotificationEvent({
+            businessId: workspaceId,
+            actorUid,
+            type: input.decision === 'verify' ? 'payment_verified' : 'payment_rejected',
+            dedupeKey: `pay_${input.decision}_${input.paymentId}`,
+            orderId: updatedOrder.id,
+            deliveryId: updatedDelivery?.id,
+            entityRef: updatedOrder.orderNumber,
+            targetScreen: updatedDelivery ? 'delivery_detail' : 'sales_orders',
+            title:
+              input.decision === 'verify'
+                ? `Payment Verified (${updatedOrder.orderNumber})`
+                : `Payment Rejected (${updatedOrder.orderNumber})`,
+            body:
+              input.decision === 'verify'
+                ? 'Payment receipt verified by authorised business staff.'
+                : 'Payment could not be confirmed. Follow up before dispatch.',
+          });
+        }
+      }
+      return { order: updatedOrder, delivery: updatedDelivery };
+    },
+    [workspaceId, isOwner, permissions, orders, deliveries, user?.uid, user?.displayName, activeMembership?.displayName]
+  );
+
+  const recordExternalRiderFeeExpense = useCallback(
+    async (input: {
+      delivery: Delivery;
+      feeMinor: number;
+      method: PaymentMethod;
+      reference?: string;
+    }): Promise<{ expense: Expense; delivery: Delivery }> => {
+      const bizId = workspaceId;
+      const actorUid = user?.uid || 'local';
+      const actorName = user?.displayName || activeMembership?.displayName || 'Business';
+      const { buildDeliveryFeeExpense } = await import('./deliveryWorkflow');
+      const expense = buildDeliveryFeeExpense({
+        delivery: input.delivery,
+        feeMinor: input.feeMinor,
+        method: input.method,
+        reference: input.reference,
+        actorUid,
+        actorName,
+      });
+      const updatedDelivery: Delivery = {
+        ...input.delivery,
+        deliveryFeeMinor: Math.max(0, Math.round(input.feeMinor)),
+        deliveryFeeExpenseId: expense.id,
+        updatedAt: Date.now(),
+        version: (input.delivery.version || 1) + 1,
+      };
+      await localDb.putExpense(expense);
+      await localDb.putDelivery(updatedDelivery);
+      setExpenses((prev) =>
+        [expense, ...prev.filter((e) => e.id !== expense.id)].sort((a, b) => b.expenseDate - a.expenseDate)
+      );
+      setDeliveries((prev) =>
+        [updatedDelivery, ...prev.filter((d) => d.id !== updatedDelivery.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+      if (bizId !== 'local') {
+        await enqueueBusinessSync(bizId, 'expenses', expense.id, expense);
+        await enqueueBusinessSync(bizId, 'deliveries', updatedDelivery.id, updatedDelivery);
+      }
+      return { expense, delivery: updatedDelivery };
+    },
+    [workspaceId, user?.uid, user?.displayName, activeMembership?.displayName]
+  );
+
   const saveSale = useCallback(
     async (sale: Sale, customerBalanceDeltaMinor = 0) => {
       const bizId = workspaceId;
@@ -2523,11 +2796,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const now = Date.now();
+      const { evaluateOrderPaymentTrust } = await import('./deliveryWorkflow');
+      const nextTrust = evaluateOrderPaymentTrust({
+        ...targetOrder,
+        paymentHistory: applied.paymentHistory,
+        amountPaidMinor: applied.amountPaidMinor,
+      });
       const updatedOrder: Order = {
         ...targetOrder,
         paymentHistory: applied.paymentHistory,
         amountPaidMinor: applied.amountPaidMinor,
         paymentStatus: applied.paymentStatus,
+        paymentVerificationStatus: nextTrust.verificationStatus,
         updatedAt: now,
         version: (targetOrder.version || 1) + 1,
       };
@@ -2544,7 +2824,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
       }
 
-      // Sync linked open delivery's amountToCollectMinor so riders always see exact balance due
+      // Sync linked open delivery's amountToCollectMinor & verification gate
       const linkedDel = targetOrder.deliveryId
         ? deliveries.find((d) => d.id === targetOrder.deliveryId && !['completed', 'cancelled'].includes(d.status))
         : undefined;
@@ -2556,6 +2836,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           orderTotalMinor: updatedOrder.totalMinor,
           orderAmountPaidMinor: updatedOrder.amountPaidMinor,
           amountToCollectMinor: Math.max(0, updatedOrder.totalMinor - applied.amountPaidMinor),
+          advancePaymentVerified: nextTrust.advanceFullyVerified,
+          paymentVerificationStatus: nextTrust.verificationStatus,
+          dispatchBlockedReason:
+            linkedDel.riderRelation === 'external_rider' && !nextTrust.advanceFullyVerified
+              ? 'Advance payment directly to the business M-Pesa Till/Paybill must be verified before dispatch.'
+              : null,
           updatedAt: now,
           version: (linkedDel.version || 1) + 1,
         };
@@ -2570,17 +2856,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (updatedCust) await enqueueBusinessSync(bizId, 'customers', updatedCust.id, updatedCust);
         if (updatedDelivery) await enqueueBusinessSync(bizId, 'deliveries', updatedDelivery.id, updatedDelivery);
         if (user?.uid && navigator.onLine && applied.applied) {
+          const isAwaiting = record.verificationStatus === 'awaiting_verification';
           void emitBusinessNotificationEvent({
             businessId: bizId,
             actorUid: user.uid,
-            type: record.type === 'refund' ? 'order_refunded' : 'payment_recorded',
+            type:
+              record.type === 'refund'
+                ? 'order_refunded'
+                : isAwaiting
+                  ? 'payment_submitted'
+                  : 'payment_recorded',
             dedupeKey: `${record.type === 'refund' ? 'refund' : 'payment'}_${record.id}`,
             orderId: updatedOrder.id,
             deliveryId: updatedDelivery?.id,
             entityRef: updatedOrder.orderNumber,
-            targetScreen: 'sales_sales',
-            title: record.type === 'refund' ? `Refund Recorded (${updatedOrder.orderNumber})` : `Payment Recorded (${updatedOrder.orderNumber})`,
-            body: `Open DeliverPin to review updated payment status.`,
+            targetScreen: updatedDelivery ? 'delivery_detail' : 'sales_orders',
+            title:
+              record.type === 'refund'
+                ? `Refund Recorded (${updatedOrder.orderNumber})`
+                : isAwaiting
+                  ? `Payment Awaiting Verification (${updatedOrder.orderNumber})`
+                  : `Payment Recorded (${updatedOrder.orderNumber})`,
+            body: isAwaiting
+              ? 'A payment reference was submitted and needs business verification.'
+              : 'Open DeliverPin to review updated payment status.',
           });
         }
       }
@@ -2681,6 +2980,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     },
     [workspaceId, sales, orders]
+  );
+
+  const adjustSaleHistoricalCost = useCallback(
+    async (
+      saleId: string,
+      lineItemId: string,
+      newUnitCostMinor: number,
+      reason: string
+    ): Promise<Sale> => {
+      const bizId = workspaceId;
+      // Enforce role & permission restriction: riders can never adjust financial costs
+      if (isRider || (!isOwner && !permissions.canManageSales && !permissions.canViewFinancialReports)) {
+        throw new Error('You do not have permission to adjust historical sale costs.');
+      }
+      const targetSale = sales.find((s) => s.id === saleId);
+      if (!targetSale) throw new Error('Sale not found.');
+      if (targetSale.deletedAt) throw new Error('Cannot adjust cost on a deleted sale.');
+
+      const actorUid = user?.uid || 'local';
+      const actorName =
+        activeMembership?.displayName || user?.displayName || user?.email || (bizId === 'local' ? 'Local User' : 'Authorized User');
+
+      const { updatedSale } = applyHistoricalCostAdjustment(
+        targetSale,
+        { lineItemId, newUnitCostMinor, reason },
+        { uid: actorUid, name: actorName }
+      );
+
+      // Accounting correction ONLY: persists strictly to sales store (never products, inventoryMovements, or customers)
+      await localDb.putSale(updatedSale);
+      setSales((prev) =>
+        [updatedSale, ...prev.filter((s) => s.id !== updatedSale.id)].sort((a, b) => b.createdAt - a.createdAt)
+      );
+
+      if (bizId !== 'local') {
+        await enqueueBusinessSync(bizId, 'sales', updatedSale.id, updatedSale);
+      }
+
+      return updatedSale;
+    },
+    [workspaceId, sales, isOwner, isRider, permissions.canManageSales, permissions.canViewFinancialReports, activeMembership?.displayName, user?.uid, user?.displayName, user?.email]
   );
 
   const cancelOrder = useCallback(
@@ -3215,9 +3555,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveSale,
         recordPosSale,
         saveOrder,
+        saveOrderWithDelivery,
+        verifyOrRejectOrderPayment,
+        recordExternalRiderFeeExpense,
         convertOrderToSale,
         recordOrderPayment,
         recordSalePayment,
+        adjustSaleHistoricalCost,
         cancelOrder,
         reconcileDeliveryToOrderAndSale,
         submitRiderDeliveryHandover,

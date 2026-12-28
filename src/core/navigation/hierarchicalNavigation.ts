@@ -29,6 +29,7 @@ export type RouteId =
   | 'sales:sales'
   | 'sales:inventory'
   | 'sales:expenses'
+  | 'sales:ledger'
   | 'sales:reports'
   | 'sales:pos'
   | 'account:root'
@@ -206,6 +207,13 @@ export const ROUTE_REGISTRY: Record<RouteId, RouteDefinition> = {
     parentRouteId: 'sales:root',
     isRoot: false,
     hashPath: '/sales/expenses',
+  },
+  'sales:ledger': {
+    id: 'sales:ledger',
+    section: 'sales',
+    parentRouteId: 'sales:root',
+    isRoot: false,
+    hashPath: '/sales/ledger',
   },
   'sales:reports': {
     id: 'sales:reports',

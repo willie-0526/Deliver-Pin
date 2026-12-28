@@ -603,14 +603,29 @@ service cloud.firestore {
           && incoming().paymentStatus in ['paid', 'partial', 'unpaid'];
         allow update: if isEmailVerified()
           && isValidId(saleId)
-          && (staffHasPermission(businessId, 'canManageSales') || staffHasPermission(businessId, 'canUsePos'))
           && incoming().businessId == existing().businessId
           && incoming().items is list && incoming().items.size() <= 100
           && isNonNegNumber(incoming().subtotalMinor)
           && isNonNegNumber(incoming().discountMinor)
           && isNonNegNumber(incoming().totalMinor)
           && isNonNegNumber(incoming().amountPaidMinor)
-          && incoming().paymentStatus in ['paid', 'partial', 'unpaid'];
+          && incoming().paymentStatus in ['paid', 'partial', 'unpaid']
+          && (
+            staffHasPermission(businessId, 'canManageSales')
+            || staffHasPermission(businessId, 'canUsePos')
+            || (
+              staffHasPermission(businessId, 'canViewFinancialReports')
+              && incoming().subtotalMinor == existing().subtotalMinor
+              && incoming().discountMinor == existing().discountMinor
+              && incoming().totalMinor == existing().totalMinor
+              && incoming().amountPaidMinor == existing().amountPaidMinor
+              && incoming().paymentStatus == existing().paymentStatus
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'items', 'missingCostFlag', 'hasMissingCost', 'missingCostItemCount',
+                'costAdjustmentHistory', 'updatedAt', 'version', 'serverSyncedAt'
+              ])
+            )
+          );
         allow delete: if false;
       }
 
@@ -679,7 +694,11 @@ service cloud.firestore {
           && incoming().businessId == businessId
           && isBoundedStr(incoming().customerName, 160)
           && isNonNegNumber(incoming().amountToCollectMinor)
-          && incoming().status in ['unassigned', 'assigned', 'pending_acceptance', 'accepted', 'in_progress', 'completed', 'cancelled', 'expired', 'reassigned'];
+          && incoming().status in [
+            'unassigned', 'offered', 'assigned', 'pending_acceptance', 'accepted',
+            'in_progress', 'arrived', 'handover_confirmed', 'payment_pending_verification',
+            'completed', 'failed', 'cancelled', 'expired', 'reassigned'
+          ];
         allow update: if isEmailVerified()
           && isValidId(deliveryId)
           && incoming().businessId == existing().businessId
@@ -700,7 +719,15 @@ service cloud.firestore {
               && (
                 (existing().assignedToUid == request.auth.uid
                   && incoming().assignedToUid == existing().assignedToUid
-                  && incoming().status in ['accepted', 'in_progress', 'completed', 'cancelled'])
+                  && incoming().status in [
+                    'accepted', 'in_progress', 'arrived', 'handover_confirmed',
+                    'payment_pending_verification', 'completed', 'failed', 'cancelled'
+                  ]
+                  && (
+                    incoming().status != 'in_progress'
+                    || existing().get('riderRelation', 'internal_member') != 'external_rider'
+                    || existing().get('advancePaymentVerified', false) == true
+                  ))
                 || (existing().status == 'pending_acceptance'
                   && incoming().assignedToUid == request.auth.uid
                   && incoming().assignedToRole == 'rider'
@@ -878,10 +905,12 @@ service cloud.firestore {
           && incoming().actorUid == request.auth.uid
           && incoming().type in [
             'new_order', 'order_assigned', 'order_reassigned', 'order_cancelled', 'order_refunded',
-            'delivery_request', 'delivery_assigned', 'delivery_reassigned', 'delivery_accepted',
-            'delivery_started', 'delivery_arrived', 'handover_completed', 'handover_failed',
-            'dispatch_expired', 'all_declined', 'payment_recorded', 'reconciliation_completed',
-            'reconciliation_attention', 'low_stock', 'invitation', 'status_change'
+            'delivery_request', 'delivery_offered', 'delivery_assigned', 'delivery_reassigned',
+            'delivery_accepted', 'delivery_declined', 'delivery_started', 'delivery_arrived',
+            'handover_completed', 'handover_failed', 'dispatch_expired', 'all_declined',
+            'payment_recorded', 'payment_submitted', 'payment_verified', 'payment_rejected',
+            'reconciliation_required', 'reconciliation_completed', 'reconciliation_attention',
+            'low_stock', 'invitation', 'status_change'
           ]
           && isBoundedStr(incoming().title, 120)
           && isBoundedStr(incoming().body, 300)
@@ -889,6 +918,71 @@ service cloud.firestore {
           && incoming().createdAt is number;
         allow update, delete: if false;
       }
+    }
+
+    // Privacy-safe Independent (External) Rider Catalog (no raw PII; client cannot self-verify)
+    match /externalRiders/{riderUid} {
+      allow get: if isSignedIn() && (
+        request.auth.uid == riderUid
+        || (resource.data.verified == true && resource.data.availabilityState == 'available')
+      );
+      allow list: if isSignedIn()
+        && resource.data.verified == true
+        && resource.data.availabilityState == 'available';
+      allow create: if isEmailVerified()
+        && request.auth.uid == riderUid
+        && incoming().uid == request.auth.uid
+        && incoming().verified == false
+        && !('email' in incoming())
+        && !('phone' in incoming())
+        && isBoundedStr(incoming().displayName, 120)
+        && isNonNegNumber(incoming().baseDeliveryFeeMinor);
+      allow update: if isEmailVerified()
+        && request.auth.uid == riderUid
+        && incoming().uid == existing().uid
+        && incoming().verified == existing().verified
+        && !('email' in incoming())
+        && !('phone' in incoming())
+        && isNonNegNumber(incoming().baseDeliveryFeeMinor);
+      allow delete: if false;
+    }
+
+    // Minimal privacy-safe External Delivery Offers (isolated from business products/orders/sales/customers)
+    match /deliveryOffers/{offerId} {
+      allow get: if isSignedIn() && isValidId(offerId) && (
+        existing().externalRiderUid == request.auth.uid
+        || staffHasPermission(existing().businessId, 'canManageDeliveries')
+        || staffHasPermission(existing().businessId, 'canDispatchRiders')
+      );
+      allow list: if isSignedIn() && (
+        resource.data.externalRiderUid == request.auth.uid
+        || staffHasPermission(resource.data.businessId, 'canManageDeliveries')
+        || staffHasPermission(resource.data.businessId, 'canDispatchRiders')
+      );
+      allow create: if isEmailVerified()
+        && isValidId(offerId)
+        && (staffHasPermission(incoming().businessId, 'canManageDeliveries')
+            || staffHasPermission(incoming().businessId, 'canDispatchRiders'))
+        && incoming().id == offerId
+        && incoming().requiresAdvancePayment == true
+        && incoming().status == 'offered'
+        && isNonNegNumber(incoming().deliveryFeeMinor)
+        && incoming().acceptedDestination == null;
+      allow update: if isEmailVerified()
+        && isValidId(offerId)
+        && incoming().businessId == existing().businessId
+        && incoming().externalRiderUid == existing().externalRiderUid
+        && (
+          (staffHasPermission(existing().businessId, 'canManageDeliveries')
+            || staffHasPermission(existing().businessId, 'canDispatchRiders'))
+          || (
+            existing().externalRiderUid == request.auth.uid
+            && existing().status == 'offered'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'respondedAt', 'updatedAt'])
+            && incoming().status in ['accepted', 'declined', 'expired']
+          )
+        );
+      allow delete: if false;
     }
 
     // Server-only notification delivery idempotency ledger

@@ -1,12 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Banknote,
-  Copy,
-  Edit3,
   FileSpreadsheet,
   Package,
   Plus,
-  Receipt,
   Search,
   ShoppingBag,
   Store,
@@ -15,15 +11,29 @@ import {
   X,
 } from 'lucide-react';
 import { CsvImportExportModal } from '../../components/CsvImportExportModal';
+import { DatePeriodFilter } from '../../components/DatePeriodFilter';
 import { GlassSelect } from '../../components/GlassSelect';
+import {
+  DEFAULT_LIST_PAGE_SIZE,
+  ListPagination,
+  paginateItems,
+} from '../../components/ListPagination';
 import { ModalSheet } from '../../components/ModalSheet';
 import { PageLayoutShell } from '../../components/PageLayoutShell';
 import { useApp } from '../../core/AppContext';
 import {
+  formatNairobiDateTime,
+  getOrderTransactionDate,
+  getSaleTransactionDate,
+  isTimestampInPeriod,
+  jumpToCurrentPeriod,
+  type DatePeriod,
+} from '../../core/datePeriods';
+import {
   appNavigationManager,
   type RouteId,
 } from '../../core/navigation/hierarchicalNavigation';
-import { computeFinancialReport } from '../../core/financials';
+import { computeSaleProfitBreakdown } from '../../core/financials';
 import { localDb } from '../../core/localDb';
 import { formatMoney, multiplyMinor, toMinorUnits } from '../../core/money';
 import type {
@@ -40,9 +50,12 @@ import type {
 } from '../../core/types';
 import { clampString, generateId, generateSequenceNumber, LIMITS } from '../../core/validation';
 import { ExpensesView } from './ExpensesView';
+import { FinancialRecordsView } from './FinancialRecordsView';
 import { FinancialReportsView } from './FinancialReportsView';
 import { InventoryLedgerPanel } from './InventoryLedgerPanel';
-import { getSyncBadgeLabel, PosView, ReceiptModal } from './PosView';
+import { OrderDetailsModal } from './OrderDetailsModal';
+import { PosView, ReceiptModal } from './PosView';
+import { SaleDetailsModal } from './SaleDetailsModal';
 
 const PRODUCT_UNITS = ['Piece', 'Kilogram', 'Litre', 'Box', 'Carton', 'Bottle'] as const;
 
@@ -81,12 +94,14 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     sales,
     orders,
     expenses,
+    deliveries,
     customers,
     workspaceId,
     activeBusiness,
     businessProfile,
     user,
     isOwner,
+    isRider,
     permissions,
     syncHealth,
     saveProduct,
@@ -96,16 +111,19 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     convertOrderToSale,
     recordOrderPayment,
     recordSalePayment,
+    adjustSaleHistoricalCost,
     cancelOrder,
   } = useApp();
 
   const canUsePos = isOwner || permissions.canUsePos;
   const canManageInventory = isOwner || permissions.canManageInventory || permissions.canManageProducts;
   const canManageExpenses = isOwner || permissions.canManageExpenses;
-  const canImportCsv = isOwner || permissions.canImportCsv;
   const canViewFinancialReports = isOwner || permissions.canViewFinancialReports;
+  const canViewLedger = isOwner || canViewFinancialReports || permissions.canManageSales || canManageExpenses;
+  const canImportCsv = isOwner || permissions.canImportCsv;
+  const canAdjustCost = !isRider && (isOwner || permissions.canManageSales || canViewFinancialReports);
 
-  type SalesSubTab = 'orders' | 'sales' | 'products' | 'inventory' | 'expenses' | 'reports';
+  type SalesSubTab = 'orders' | 'sales' | 'products' | 'inventory' | 'expenses' | 'ledger' | 'reports';
   const salesStack = navSnapshot.sectionStacks.sales;
   const posOpen = salesStack[salesStack.length - 1]?.routeId === 'sales:pos';
   const subTab: SalesSubTab = (() => {
@@ -115,6 +133,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
       if (rid === 'sales:sales') return 'sales';
       if (rid === 'sales:inventory') return 'inventory';
       if (rid === 'sales:expenses') return 'expenses';
+      if (rid === 'sales:ledger') return 'ledger';
       if (rid === 'sales:reports') return 'reports';
       if (rid === 'sales:orders') return 'orders';
     }
@@ -142,6 +161,27 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
   const handleRegisterPosBackHandler = React.useCallback((fn: (() => boolean) | null) => {
     appNavigationManager.setNestedBackHandler('sales', fn);
   }, []);
+
+  // Shared Nairobi (EAT) period across Orders, Sales, Expenses, Records, and Reports
+  const [selectedPeriod, setSelectedPeriod] = useState<DatePeriod>(() => jumpToCurrentPeriod('monthly'));
+  const [salesQuickFilter, setSalesQuickFilter] = useState<'all' | 'paid' | 'outstanding' | 'missing_cost'>('all');
+  const [ordersPage, setOrdersPage] = useState(1);
+  const [salesPage, setSalesPage] = useState(1);
+  const [detailSaleId, setDetailSaleId] = useState<string | null>(null);
+  const [detailOrderId, setDetailOrderId] = useState<string | null>(null);
+  const detailSale = useMemo(
+    () => (detailSaleId ? sales.find((s) => s.id === detailSaleId) || null : null),
+    [sales, detailSaleId]
+  );
+  const detailOrder = useMemo(
+    () => (detailOrderId ? orders.find((o) => o.id === detailOrderId) || null : null),
+    [orders, detailOrderId]
+  );
+  const detailOrderDelivery = useMemo(
+    () => (detailOrder?.deliveryId ? deliveries.find((d) => d.id === detailOrder.deliveryId) || null : null),
+    [deliveries, detailOrder]
+  );
+
   const [csvModalOpen, setCsvModalOpen] = useState(false);
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
   const [pendingKeys, setPendingKeys] = useState<Set<string>>(() => new Set());
@@ -195,26 +235,23 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     }
   }, [initialCustomerForOrder]);
 
-  // Strictly separate completed Sales Revenue from unconverted Order Pipeline & Advances
-  const kpis = useMemo(() => {
-    const report = computeFinancialReport({
-      sales,
-      expenses,
-      products,
-      orders,
-      range: { fromMs: null, toMs: null },
-    });
-    return {
-      totalSalesMinor: report.netSalesMinor,
-      collectedMinor: report.cashCollectedTotalMinor,
-      mpesaMinor: report.collectedMpesaMinor,
-      cashMinor: report.collectedCashMinor,
-      balanceMinor: report.receivablesMinor,
-      orderPipelineMinor: report.unconvertedOrderValueMinor,
-      orderAdvancesMinor: report.orderAdvancesCollectedMinor,
-      unconvertedOrderCount: report.unconvertedOrderCount,
-    };
-  }, [sales, orders, expenses, products]);
+  // Reset list pagination whenever filters/period/search change
+  useEffect(() => {
+    setOrdersPage(1);
+  }, [selectedPeriod.startDateKey, selectedPeriod.endDateKey, searchQuery]);
+
+  useEffect(() => {
+    setSalesPage(1);
+  }, [selectedPeriod.startDateKey, selectedPeriod.endDateKey, salesQuickFilter, searchQuery]);
+
+  // Precompute sale profit breakdowns once per sales change
+  const saleBreakdowns = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeSaleProfitBreakdown>>();
+    for (const s of sales) {
+      map.set(s.id, computeSaleProfitBreakdown(s));
+    }
+    return map;
+  }, [sales]);
 
   // Context-aware offline search over already-loaded local data (no extra DB queries)
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -228,25 +265,74 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
   }, [products, normalizedQuery]);
 
   const filteredOrders = useMemo(() => {
-    if (!normalizedQuery) return orders;
-    return orders.filter((o) => {
-      const itemNames = o.items.map((i) => i.name).join(' ');
-      const hay = [o.orderNumber, o.customerName, o.notes, itemNames].filter(Boolean).join(' ').toLowerCase();
-      return hay.includes(normalizedQuery);
-    });
-  }, [orders, normalizedQuery]);
+    return orders
+      .filter((o) => {
+        if (!isTimestampInPeriod(getOrderTransactionDate(o), selectedPeriod)) return false;
+        if (!normalizedQuery) return true;
+        const itemNames = o.items.map((i) => i.name).join(' ');
+        const hay = [o.orderNumber, o.customerName, o.notes, itemNames].filter(Boolean).join(' ').toLowerCase();
+        return hay.includes(normalizedQuery);
+      })
+      .sort((a, b) => getOrderTransactionDate(b) - getOrderTransactionDate(a));
+  }, [orders, selectedPeriod, normalizedQuery]);
 
   const filteredSales = useMemo(() => {
-    if (!normalizedQuery) return sales;
-    return sales.filter((s) => {
-      const itemNames = s.items.map((i) => i.name).join(' ');
-      const hay = [s.saleNumber, s.receiptNumber, s.customerName, s.mpesaReference, s.notes, itemNames]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-      return hay.includes(normalizedQuery);
-    });
-  }, [sales, normalizedQuery]);
+    return sales
+      .filter((s) => {
+        if (!isTimestampInPeriod(getSaleTransactionDate(s), selectedPeriod)) return false;
+        if (salesQuickFilter === 'paid' && s.paymentStatus !== 'paid') return false;
+        if (salesQuickFilter === 'outstanding' && Math.max(0, s.totalMinor - s.amountPaidMinor) <= 0) return false;
+        if (salesQuickFilter === 'missing_cost') {
+          const bd = saleBreakdowns.get(s.id);
+          if (!bd?.hasMissingCost) return false;
+        }
+        if (!normalizedQuery) return true;
+        const itemNames = s.items.map((i) => i.name).join(' ');
+        const hay = [s.saleNumber, s.receiptNumber, s.customerName, s.mpesaReference, s.notes, itemNames]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(normalizedQuery);
+      })
+      .sort((a, b) => getSaleTransactionDate(b) - getSaleTransactionDate(a));
+  }, [sales, selectedPeriod, salesQuickFilter, saleBreakdowns, normalizedQuery]);
+
+  const pagedOrders = useMemo(
+    () => paginateItems(filteredOrders, ordersPage, DEFAULT_LIST_PAGE_SIZE),
+    [filteredOrders, ordersPage]
+  );
+
+  const pagedSales = useMemo(
+    () => paginateItems(filteredSales, salesPage, DEFAULT_LIST_PAGE_SIZE),
+    [filteredSales, salesPage]
+  );
+
+  const sectionOptions = useMemo(
+    () =>
+      (
+        [
+          { value: 'orders', label: 'Orders', sublabel: `${orders.length} record(s)`, show: true },
+          { value: 'products', label: 'Products', sublabel: `${products.length} item(s)`, show: true },
+          { value: 'sales', label: 'Sales', sublabel: `${sales.length} record(s)`, show: true },
+          { value: 'inventory', label: 'Inventory', sublabel: 'Stock movements', show: canManageInventory },
+          { value: 'expenses', label: 'Expenses', sublabel: `${expenses.length} record(s)`, show: canManageExpenses },
+          { value: 'ledger', label: 'Records', sublabel: 'Transaction ledger', show: canViewLedger },
+          { value: 'reports', label: 'Reports', sublabel: 'Summaries & exports', show: canViewFinancialReports },
+        ] as const
+      )
+        .filter((item) => item.show)
+        .map(({ value, label, sublabel }) => ({ value, label, sublabel })),
+    [
+      orders.length,
+      products.length,
+      sales.length,
+      expenses.length,
+      canManageInventory,
+      canManageExpenses,
+      canViewLedger,
+      canViewFinancialReports,
+    ]
+  );
 
   const searchPlaceholder =
     subTab === 'products'
@@ -411,39 +497,22 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
             )}
 
             <div className="flex items-center justify-between gap-2 w-full">
-              <div className="flex items-center gap-1.5 p-1 dp-glass-regular rounded-full max-w-full overflow-x-auto dp-no-scrollbar">
-                {(
-                  [
-                    { id: 'orders', label: `Orders (${orders.length})`, show: true },
-                    { id: 'products', label: `Products (${products.length})`, show: true },
-                    { id: 'sales', label: `Sales (${sales.length})`, show: true },
-                    { id: 'inventory', label: 'Inventory', show: canManageInventory },
-                    { id: 'expenses', label: `Expenses (${expenses.length})`, show: canManageExpenses },
-                    { id: 'reports', label: 'Reports', show: canViewFinancialReports },
-                  ] as const
-                )
-                  .filter((t) => t.show)
-                  .map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      aria-pressed={subTab === tab.id}
-                      onClick={() => setSubTab(tab.id)}
-                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors tabular-nums ${
-                        subTab === tab.id ? 'dp-glass-pill-active' : 'dp-glass-pill-idle'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-              </div>
+              <GlassSelect
+                size="sm"
+                value={subTab}
+                onChange={(v) => setSubTab(v as SalesSubTab)}
+                options={sectionOptions}
+                ariaLabel="Sales and orders section"
+                className="w-[180px] sm:w-[210px] shrink-0"
+                buttonClassName="font-bold text-[#0A1C3F] dark:text-slate-100 dp-glass-control"
+              />
 
               <div className="flex items-center gap-1.5 shrink-0">
                 {canImportCsv && (
                   <button
                     type="button"
                     onClick={() => setCsvModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F]"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] dark:text-slate-100"
                     title="Import / Export CSV"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -465,8 +534,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
           </div>
         }
       >
-        <div className="space-y-4">
-        {/* 4-card KPI grid strictly showing completed Sales Revenue (Order Pipeline shown separately) */}
+        <div className="space-y-3.5">
         {actionMessage && (
           <div
             className={`px-4 py-2.5 rounded-[20px] text-xs font-medium flex items-center justify-between gap-2 ${
@@ -479,46 +547,29 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
             </button>
           </div>
         )}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="rounded-[22px] dp-glass-prominent p-3.5">
-            <p className="text-[0.6875rem] font-medium text-slate-600">Sales revenue</p>
-            <p className="text-sm sm:text-base font-bold text-[#0A1C3F] tabular-nums mt-0.5 truncate">
-              {formatMoney(kpis.totalSalesMinor)}
-            </p>
-            {kpis.unconvertedOrderCount > 0 && (
-              <p className="text-[0.625rem] text-slate-500 tabular-nums mt-0.5 truncate">
-                Pipeline: {formatMoney(kpis.orderPipelineMinor)} ({kpis.unconvertedOrderCount})
-              </p>
-            )}
-          </div>
-          <div className="rounded-[22px] dp-glass-prominent p-3.5">
-            <p className="text-[0.6875rem] font-medium text-slate-600">Collected (sales)</p>
-            <p className="text-sm sm:text-base font-bold text-[#0D9488] tabular-nums mt-0.5 truncate">
-              {formatMoney(kpis.collectedMinor)}
-            </p>
-            {kpis.balanceMinor > 0 ? (
-              <p className="text-[0.625rem] text-amber-700 font-semibold tabular-nums mt-0.5 truncate">
-                Bal: {formatMoney(kpis.balanceMinor)}
-              </p>
-            ) : kpis.orderAdvancesMinor > 0 ? (
-              <p className="text-[0.625rem] text-slate-500 tabular-nums mt-0.5 truncate">
-                Advances: {formatMoney(kpis.orderAdvancesMinor)}
-              </p>
-            ) : null}
-          </div>
-          <div className="rounded-[22px] dp-glass-prominent p-3.5">
-            <p className="text-[0.6875rem] font-medium text-slate-600">M-Pesa (sales)</p>
-            <p className="text-sm sm:text-base font-bold text-[#0A1C3F] tabular-nums mt-0.5 truncate">
-              {formatMoney(kpis.mpesaMinor)}
-            </p>
-          </div>
-          <div className="rounded-[22px] dp-glass-prominent p-3.5">
-            <p className="text-[0.6875rem] font-medium text-slate-600">Cash (sales)</p>
-            <p className="text-sm sm:text-base font-bold text-[#0A1C3F] tabular-nums mt-0.5 truncate">
-              {formatMoney(kpis.cashMinor)}
-            </p>
-          </div>
-        </div>
+        {(subTab === 'orders' || subTab === 'sales') && (
+          <DatePeriodFilter
+            period={selectedPeriod}
+            onChange={setSelectedPeriod}
+            trailing={
+              subTab === 'sales' ? (
+                <GlassSelect
+                  size="sm"
+                  value={salesQuickFilter}
+                  onChange={(v) => setSalesQuickFilter(v as typeof salesQuickFilter)}
+                  ariaLabel="Filter sales status"
+                  className="w-[155px]"
+                  options={[
+                    { value: 'all', label: 'All sales' },
+                    { value: 'paid', label: 'Paid' },
+                    { value: 'outstanding', label: 'Partial / Unpaid' },
+                    { value: 'missing_cost', label: 'Missing cost' },
+                  ]}
+                />
+              ) : undefined
+            }
+          />
+        )}
 
         <div>
         {subTab === 'orders' && (
@@ -558,146 +609,56 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredOrders.map((o) => {
-                const paidMinor = getOrderAmountPaidMinor(o);
-                const balanceMinor = Math.max(0, o.totalMinor - paidMinor);
-                const payStatus = getOrderPaymentStatus(o);
-                const itemCount = o.items.reduce((sum, i) => sum + i.quantity, 0);
+              <div className="rounded-[24px] dp-glass-regular divide-y divide-slate-200/50 dark:divide-white/10 overflow-hidden">
+                {pagedOrders.map((o) => {
+                  const paidMinor = getOrderAmountPaidMinor(o);
+                  const payStatus = getOrderPaymentStatus(o);
+                  const statusColor =
+                    payStatus === 'paid'
+                      ? 'text-[#0D9488] dark:text-teal-300'
+                      : payStatus === 'partial'
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : 'text-slate-500 dark:text-slate-400';
 
-                return (
-                  <div key={o.id} className="rounded-[24px] dp-glass-prominent p-4 space-y-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-bold text-[#0A1C3F] truncate">{o.customerName}</p>
-                          <span className="font-mono text-[0.6875rem] text-slate-500">{o.orderNumber}</span>
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-[0.625rem] font-bold uppercase tracking-wide ${
-                              payStatus === 'paid'
-                                ? 'dp-badge-success'
-                                : payStatus === 'partial'
-                                  ? 'dp-badge-warning'
-                                  : 'dp-badge-neutral'
-                            }`}
-                          >
-                            {payStatus}
-                          </span>
-                          {o.saleId && (
-                            <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-mono font-semibold bg-teal-50 text-[#0F766E] border border-teal-200">
-                              Sale: {o.saleNumber || o.saleId.slice(-6)}
-                            </span>
-                          )}
-                          {o.status === 'cancelled' && (
-                            <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-bold bg-red-50 text-red-700 border border-red-200">
-                              Cancelled
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-slate-600 mt-0.5">
-                          {itemCount} qty · {o.items.length} line(s) ·{' '}
-                          <span className="capitalize">{o.status.replace('_', ' ')}</span>
-                          {o.deliveryRequired ? ' · Delivery linked' : ' · Pickup'} ·{' '}
-                          {new Date(o.createdAt).toLocaleDateString()}
+                  return (
+                    <div key={o.id} className="px-4 py-3 flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-[#0A1C3F] dark:text-slate-100 truncate">
+                          {o.customerName}
                         </p>
-                        {o.items.length > 0 && (
-                          <p className="text-[0.6875rem] text-slate-600 mt-1 truncate">
-                            {o.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')}
-                          </p>
-                        )}
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate tabular-nums">
+                          <span className="font-mono">{o.orderNumber}</span> ·{' '}
+                          {formatNairobiDateTime(getOrderTransactionDate(o))} EAT
+                        </p>
                       </div>
-                      <div className="text-right shrink-0">
-                        <p className="text-sm font-bold text-[#0A1C3F] tabular-nums">{formatMoney(o.totalMinor)}</p>
-                        {paidMinor > 0 && (
-                          <p className="text-[0.6875rem] text-[#0D9488] font-medium tabular-nums">
-                            Paid: {formatMoney(paidMinor)}
+                      <div className="flex items-center gap-3 shrink-0">
+                        <div className="text-right tabular-nums">
+                          <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">
+                            {formatMoney(o.totalMinor)}
                           </p>
-                        )}
-                        {balanceMinor > 0 && o.status !== 'cancelled' && (
-                          <p className="text-[0.6875rem] text-amber-700 font-semibold tabular-nums">
-                            Bal: {formatMoney(balanceMinor)}
+                          <p className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                            Paid {formatMoney(paidMinor)} ·{' '}
+                            <span className={`capitalize font-semibold ${statusColor}`}>{payStatus}</span>
                           </p>
-                        )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setDetailOrderId(o.id)}
+                          className="min-h-[34px] px-3 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] dark:text-slate-100"
+                        >
+                          Details
+                        </button>
                       </div>
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/60">
-                      {!o.saleId && o.status !== 'cancelled' && balanceMinor > 0 && permissions.canManageOrders && (
-                        <button
-                          type="button"
-                          onClick={() => setPaymentTarget({ kind: 'order', record: o, mode: 'payment' })}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-sm border border-white/25"
-                        >
-                          <Banknote className="w-3.5 h-3.5" />
-                          Record Payment
-                        </button>
-                      )}
-                      {!o.saleId && o.status !== 'cancelled' && permissions.canManageOrders && permissions.canManageSales && (
-                        <button
-                          type="button"
-                          disabled={convertingOrderId === o.id}
-                          onClick={() => void handleFulfillAndConvert(o)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-orange-cta text-xs font-bold disabled:opacity-50"
-                        >
-                          <ShoppingBag className="w-3.5 h-3.5" />
-                          {convertingOrderId === o.id ? 'Converting...' : 'Fulfill & Convert'}
-                        </button>
-                      )}
-                      {!o.saleId && o.status !== 'cancelled' && permissions.canManageOrders && (
-                        <button
-                          type="button"
-                          onClick={() => handleEditOrder(o)}
-                          className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F]"
-                        >
-                          <Edit3 className="w-3 h-3" />
-                          Edit
-                        </button>
-                      )}
-                      {o.saleId && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSubTab('sales');
-                            setSearchQuery(o.saleNumber || o.orderNumber);
-                          }}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0F766E]"
-                        >
-                          <Receipt className="w-3 h-3" />
-                          View/Pay Sale
-                        </button>
-                      )}
-                      {permissions.canManageOrders && (
-                        <button
-                          type="button"
-                          onClick={() => handleRepeatOrder(o)}
-                          className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F]"
-                        >
-                          <Copy className="w-3 h-3" />
-                          Repeat
-                        </button>
-                      )}
-                      {!o.saleId && o.status !== 'cancelled' && permissions.canManageOrders && (
-                        <button
-                          type="button"
-                          onClick={() => void handleCancelOrder(o)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-red-200/80 bg-red-50/75 text-red-700 text-xs font-semibold hover:bg-red-100/80"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          Cancel
-                        </button>
-                      )}
-                      {o.deliveryRequired && onNavigateToDeliveries && (
-                        <button
-                          type="button"
-                          onClick={onNavigateToDeliveries}
-                          className="ml-auto text-xs font-semibold text-[#FF6B00] hover:underline"
-                        >
-                          View delivery
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+              <ListPagination
+                page={ordersPage}
+                pageSize={DEFAULT_LIST_PAGE_SIZE}
+                totalItems={filteredOrders.length}
+                onPageChange={setOrdersPage}
+              />
             </div>
           )
         )}
@@ -727,123 +688,79 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
             <div className="rounded-[26px] dp-glass-prominent p-8 text-center space-y-2">
               <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">No matching sales found</p>
               <p className="text-xs text-slate-600 dark:text-slate-300">
-                Try searching a different customer name, sale number, or M-Pesa reference.
+                Try adjusting the date period, status filter, or searching a different customer, sale number, or M-Pesa reference.
               </p>
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-control text-xs font-semibold"
-              >
-                Clear search
-              </button>
+              <div className="flex items-center justify-center gap-2 pt-1">
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-control text-xs font-semibold"
+                  >
+                    Clear search
+                  </button>
+                )}
+                {salesQuickFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setSalesQuickFilter('all')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-control text-xs font-semibold"
+                  >
+                    Show all sales
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredSales.map((s) => {
-                const balanceMinor = Math.max(0, s.totalMinor - s.amountPaidMinor);
-                return (
-                  <div key={s.id} className="rounded-[24px] dp-glass-prominent p-4 space-y-2.5">
-                    <div className="flex items-start justify-between gap-4">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-bold text-[#0A1C3F] truncate">
-                            {s.customerName || 'Walk-in customer'}
-                          </p>
-                          <span className="font-mono text-[0.6875rem] text-slate-500">{s.saleNumber}</span>
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-[0.625rem] font-bold uppercase tracking-wide ${
-                              s.paymentStatus === 'paid'
-                                ? 'dp-badge-success'
-                                : s.paymentStatus === 'partial'
-                                  ? 'dp-badge-warning'
-                                  : 'dp-badge-neutral'
-                            }`}
-                          >
-                            {s.paymentStatus}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-600 mt-0.5">
-                          {s.items.length} item(s) · {PAYMENT_METHOD_LABEL[s.paymentMethod]} ·{' '}
-                          {new Date(s.createdAt).toLocaleDateString()}
-                          {s.mpesaReference ? ` · Ref: ${s.mpesaReference}` : ''}
+              <div className="rounded-[24px] dp-glass-regular divide-y divide-slate-200/50 dark:divide-white/10 overflow-hidden">
+                {pagedSales.map((s) => {
+                  const statusColor =
+                    s.paymentStatus === 'paid'
+                      ? 'text-[#0D9488] dark:text-teal-300'
+                      : s.paymentStatus === 'partial'
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : 'text-slate-500 dark:text-slate-400';
+
+                  return (
+                    <div key={s.id} className="px-4 py-3 flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-[#0A1C3F] dark:text-slate-100 truncate">
+                          {s.customerName || 'Walk-in customer'}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate tabular-nums">
+                          <span className="font-mono">{s.saleNumber}</span> ·{' '}
+                          {formatNairobiDateTime(getSaleTransactionDate(s))} EAT
                         </p>
                       </div>
-                      <div className="text-right shrink-0">
-                        <p className="text-sm font-bold text-[#0A1C3F] tabular-nums">{formatMoney(s.totalMinor)}</p>
-                        {s.discountMinor > 0 && (
-                          <p className="text-[0.6875rem] text-slate-500 tabular-nums">Disc: {formatMoney(s.discountMinor)}</p>
-                        )}
-                        {balanceMinor > 0 && (
-                          <p className="text-[0.6875rem] text-amber-700 font-semibold tabular-nums">
-                            Bal: {formatMoney(balanceMinor)}
+                      <div className="flex items-center gap-3 shrink-0">
+                        <div className="text-right tabular-nums">
+                          <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">
+                            {formatMoney(s.totalMinor)}
                           </p>
-                        )}
-                      </div>
-                    </div>
-                    <div className="pt-2 border-t border-slate-200/60 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {(() => {
-                          const syncMeta = getSyncBadgeLabel(getSaleSyncBadge(s.id));
-                          return (
-                            <span className={`px-2 py-0.5 rounded-full text-[0.625rem] font-semibold ${syncMeta.className}`}>
-                              {syncMeta.label}
-                            </span>
-                          );
-                        })()}
-                        {(s.source === 'order_conversion' || s.orderId) && (
-                          <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-mono font-semibold bg-teal-50 text-[#0F766E] border border-teal-200">
-                            {s.orderNumber || 'From Order'}
-                          </span>
-                        )}
-                        {s.source === 'pos' && (
-                          <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
-                            POS
-                          </span>
-                        )}
-                        {s.source === 'csv_import' && (
-                          <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-semibold bg-sky-50 text-sky-800 border border-sky-200">
-                            CSV Import
-                          </span>
-                        )}
-                        {s.missingCostFlag && (
-                          <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                            Missing cost
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                            Paid {formatMoney(s.amountPaidMinor)} ·{' '}
+                            <span className={`capitalize font-semibold ${statusColor}`}>{s.paymentStatus}</span>
+                          </p>
+                        </div>
                         <button
                           type="button"
-                          onClick={() => setReceiptSale(s)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F]"
+                          onClick={() => setDetailSaleId(s.id)}
+                          className="min-h-[34px] px-3 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] dark:text-slate-100"
                         >
-                          <Receipt className="w-3.5 h-3.5" />
-                          Receipt
+                          Details
                         </button>
-                        {s.amountPaidMinor > 0 && permissions.canManageSales && (
-                          <button
-                            type="button"
-                            onClick={() => setPaymentTarget({ kind: 'sale', record: s, mode: 'refund' })}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-red-200/80 bg-red-50/75 text-red-700 text-xs font-semibold"
-                          >
-                            Refund
-                          </button>
-                        )}
-                        {balanceMinor > 0 && permissions.canManageSales && (
-                          <button
-                            type="button"
-                            onClick={() => setPaymentTarget({ kind: 'sale', record: s, mode: 'payment' })}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-sm border border-white/25"
-                          >
-                            <Banknote className="w-3.5 h-3.5" />
-                            Record Payment
-                          </button>
-                        )}
                       </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+              <ListPagination
+                page={salesPage}
+                pageSize={DEFAULT_LIST_PAGE_SIZE}
+                totalItems={filteredSales.length}
+                onPageChange={setSalesPage}
+              />
             </div>
           )
         )}
@@ -926,8 +843,25 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
           )
         )}
         {subTab === 'inventory' && <InventoryLedgerPanel />}
-        {subTab === 'expenses' && <ExpensesView />}
-        {subTab === 'reports' && <FinancialReportsView />}
+        {subTab === 'expenses' && (
+          <ExpensesView period={selectedPeriod} onChangePeriod={setSelectedPeriod} />
+        )}
+        {subTab === 'ledger' && (
+          <FinancialRecordsView
+            period={selectedPeriod}
+            onChangePeriod={setSelectedPeriod}
+            onOpenSale={(saleId) => setDetailSaleId(saleId)}
+            onOpenOrder={(orderId) => setDetailOrderId(orderId)}
+          />
+        )}
+        {subTab === 'reports' && (
+          <FinancialReportsView
+            period={selectedPeriod}
+            onChangePeriod={setSelectedPeriod}
+            onOpenSale={(saleId) => setDetailSaleId(saleId)}
+            onOpenOrder={(orderId) => setDetailOrderId(orderId)}
+          />
+        )}
         </div>
         </div>
       </PageLayoutShell>
@@ -950,7 +884,16 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
         products={products}
         onClose={() => setSaleModalOpen(false)}
         onSave={async (sale, deltaMinor) => {
-          await saveSale({ ...sale, businessId: workspaceId, createdBy: user?.uid || 'local' }, deltaMinor);
+          await saveSale(
+            {
+              ...sale,
+              businessId: workspaceId,
+              createdBy: user?.uid || 'local',
+              createdByName: user?.displayName || user?.email || undefined,
+              saleDate: sale.saleDate || sale.createdAt,
+            },
+            deltaMinor
+          );
           setSaleModalOpen(false);
         }}
       />
@@ -1028,6 +971,65 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
         cashierName={user?.displayName || undefined}
         syncBadge={receiptSale ? getSaleSyncBadge(receiptSale.id) : 'saved_locally'}
         onClose={() => setReceiptSale(null)}
+      />
+
+      {/* Order Details Modal */}
+      <OrderDetailsModal
+        open={Boolean(detailOrder)}
+        order={detailOrder}
+        delivery={detailOrderDelivery}
+        canManageOrders={permissions.canManageOrders}
+        canManageSales={permissions.canManageSales}
+        converting={Boolean(detailOrder && convertingOrderId === detailOrder.id)}
+        onClose={() => setDetailOrderId(null)}
+        onRecordPayment={(order) => {
+          setPaymentTarget({ kind: 'order', record: order, mode: 'payment' });
+        }}
+        onFulfillAndConvert={(order) => {
+          void handleFulfillAndConvert(order);
+        }}
+        onEdit={(order) => {
+          setDetailOrderId(null);
+          handleEditOrder(order);
+        }}
+        onRepeat={(order) => {
+          setDetailOrderId(null);
+          handleRepeatOrder(order);
+        }}
+        onCancel={(order) => {
+          setDetailOrderId(null);
+          void handleCancelOrder(order);
+        }}
+        onOpenSale={(saleId) => {
+          setDetailOrderId(null);
+          setDetailSaleId(saleId);
+        }}
+        onNavigateToDeliveries={onNavigateToDeliveries}
+      />
+
+      {/* Sale Details & Historical Cost Adjustment Modal */}
+      <SaleDetailsModal
+        open={Boolean(detailSale)}
+        sale={detailSale}
+        canAdjustCost={canAdjustCost}
+        canManagePayments={permissions.canManageSales}
+        onClose={() => setDetailSaleId(null)}
+        onAdjustCost={async (saleId, lineItemId, newUnitCostMinor, reason) => {
+          await adjustSaleHistoricalCost(saleId, lineItemId, newUnitCostMinor, reason);
+        }}
+        onOpenReceipt={(sale) => {
+          setReceiptSale(sale);
+        }}
+        onRecordPayment={(sale) => {
+          setPaymentTarget({ kind: 'sale', record: sale, mode: 'payment' });
+        }}
+        onRecordRefund={(sale) => {
+          setPaymentTarget({ kind: 'sale', record: sale, mode: 'refund' });
+        }}
+        onOpenOrder={(orderId) => {
+          setDetailSaleId(null);
+          setDetailOrderId(orderId);
+        }}
       />
 
       {/* Full-Screen POS Mode */}
@@ -1276,7 +1278,7 @@ const ProductModal: React.FC<{
 };
 
 // --- Line Item Builder supporting existing products (editable price) + custom items ---
-const LineItemsEditor: React.FC<{
+export const LineItemsEditor: React.FC<{
   products: Product[];
   items: SaleLineItem[];
   onChange: (items: SaleLineItem[]) => void;
@@ -1590,9 +1592,16 @@ const RecordSaleModal: React.FC<{
           mpesaReference: clampString(mpesaRef, 40) || undefined,
           paymentHistory: initialHistory,
           source: 'standard',
+          saleDate: now,
           missingCostFlag: items.some(
             (i) => i.unitCostMinorSnapshot === null || i.unitCostMinorSnapshot === undefined
           ),
+          hasMissingCost: items.some(
+            (i) => i.unitCostMinorSnapshot === null || i.unitCostMinorSnapshot === undefined
+          ),
+          missingCostItemCount: items.filter(
+            (i) => i.unitCostMinorSnapshot === null || i.unitCostMinorSnapshot === undefined
+          ).length,
           notes: clampString(notes, LIMITS.NOTES_MAX),
           createdBy: 'local',
           createdAt: now,
@@ -1895,6 +1904,7 @@ const CreateOrderModal: React.FC<{
       deliveryId,
       saleId: editingOrder?.saleId || null,
       notes: clampString(notes, LIMITS.NOTES_MAX),
+      orderDate: editingOrder?.orderDate || editingOrder?.createdAt || now,
       createdBy: editingOrder?.createdBy || 'local',
       createdAt: editingOrder?.createdAt || now,
       updatedAt: now,

@@ -477,7 +477,13 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
     setCollectionOutcome(next);
     if (!handoverDelivery) return;
     const dueMinor = Math.max(0, handoverDelivery.amountToCollectMinor || 0);
-    if (next === 'none' || next === 'refused' || next === 'already_paid') {
+    if (
+      next === 'none' ||
+      next === 'refused' ||
+      next === 'already_paid' ||
+      next === 'paid_direct_to_business' ||
+      next === 'awaiting_verification'
+    ) {
       setPaymentRows([]);
     } else if (next === 'full') {
       setPaymentRows([
@@ -567,6 +573,8 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
           recordedByName: user.displayName || user.email || 'Rider',
           recordedAt: now,
           verificationType: 'manual',
+          verificationStatus: 'awaiting_verification',
+          paidDirectlyToBusiness: row.method === 'mpesa' || row.method === 'bank_transfer',
         });
       }
       const totalCollected = collections.reduce((sum, c) => sum + c.amountMinor, 0);
@@ -957,7 +965,67 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                           </a>
                         </>
                       )}
-                      {['assigned', 'accepted'].includes(d.status) && user && (
+                      {d.status === 'assigned' && user && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={!isOnline || actingId === d.id}
+                            onClick={async () => {
+                              setActingId(d.id);
+                              try {
+                                const updated = await updateRiderDeliveryProgress(
+                                  d,
+                                  'accepted',
+                                  { uid: user.uid, name: user.displayName || user.email || 'Rider' }
+                                );
+                                await saveDelivery(updated);
+                                setFeedback({
+                                  text: `Accepted ${d.deliveryNumber}. Tap Start Delivery when ready.`,
+                                  tone: 'info',
+                                });
+                              } catch (err) {
+                                setFeedback({
+                                  text: err instanceof Error ? err.message : 'Could not accept delivery.',
+                                  tone: 'warning',
+                                });
+                              } finally {
+                                setActingId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-orange-cta text-xs font-bold disabled:opacity-50"
+                          >
+                            Accept Delivery
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isOnline || actingId === d.id}
+                            onClick={async () => {
+                              setActingId(d.id);
+                              try {
+                                await saveDelivery({
+                                  ...d,
+                                  status: 'unassigned',
+                                  assignedToUid: null,
+                                  assignedToName: null,
+                                  assignedToRole: null,
+                                  acceptedAt: null,
+                                  updatedAt: Date.now(),
+                                });
+                                setFeedback({
+                                  text: `Declined ${d.deliveryNumber}. Owner can reassign it.`,
+                                  tone: 'info',
+                                });
+                              } finally {
+                                setActingId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full dp-glass-control text-xs font-semibold text-slate-700 disabled:opacity-50"
+                          >
+                            Decline
+                          </button>
+                        </>
+                      )}
+                      {d.status === 'accepted' && user && (
                         <button
                           type="button"
                           disabled={!isOnline || actingId === d.id}
@@ -967,7 +1035,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                           {startingDeliveryId === d.id || actingId === d.id ? 'Starting...' : 'Start Delivery'}
                         </button>
                       )}
-                      {d.status === 'in_progress' && (
+                      {(d.status === 'in_progress' || d.status === 'arrived') && (
                         <>
                           {!isTracked && (
                             <button
@@ -982,7 +1050,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                           <button
                             type="button"
                             disabled={actingId === d.id}
-                            onClick={() => openHandoverModal(d, false)}
+                            onClick={() => openHandoverModal(d, d.status === 'arrived')}
                             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-[0_6px_16px_rgba(13,148,136,0.28)] border border-white/25 disabled:opacity-50"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1159,12 +1227,21 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                   <label className="block text-xs font-semibold text-[#0A1C3F]">Payment Outcome</label>
                   <div className="grid grid-cols-2 gap-2">
                     {(
-                      [
-                        { id: 'full', label: 'Full Payment' },
-                        { id: 'partial', label: 'Partial Payment' },
-                        { id: 'none', label: 'No Payment Received' },
-                        { id: 'refused', label: 'Customer Refused' },
-                      ] as const
+                      handoverDelivery.riderRelation === 'external_rider'
+                        ? ([
+                            { id: 'already_paid', label: 'Already Paid' },
+                            { id: 'paid_direct_to_business', label: 'Paid Direct to Business' },
+                            { id: 'awaiting_verification', label: 'Awaiting Verification' },
+                            { id: 'none', label: 'Unpaid / Issue' },
+                          ] as const)
+                        : ([
+                            { id: 'full', label: 'Cash/Pay Collected (Full)' },
+                            { id: 'partial', label: 'Partially Paid' },
+                            { id: 'paid_direct_to_business', label: 'Paid Direct to Business' },
+                            { id: 'awaiting_verification', label: 'Awaiting Verification' },
+                            { id: 'none', label: 'Unpaid' },
+                            { id: 'refused', label: 'Customer Refused' },
+                          ] as const)
                     ).map((opt) => (
                       <button
                         key={opt.id}

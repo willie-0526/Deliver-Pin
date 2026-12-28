@@ -57,6 +57,11 @@ import type {
   RouteStop,
 } from '../../core/types';
 import { clampString, generateId, generateSequenceNumber, LIMITS } from '../../core/validation';
+import {
+  DELIVERY_STATUS_LABELS,
+  evaluateExternalDispatchGate,
+} from '../../core/deliveryWorkflow';
+import { GuidedOrderDeliveryWizard, type WizardScreen } from './GuidedOrderDeliveryWizard';
 
 interface DeliveriesAndRouteViewProps {
   onOpenDepotSetup: () => void;
@@ -118,6 +123,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   const {
     navSnapshot,
     deliveries,
+    orders,
     customers,
     depotLocation,
     teamMembers,
@@ -151,6 +157,11 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   const [statusTab, setStatusTab] = useState<StatusFilterTab>('pending');
   const [searchQuery, setSearchQuery] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const [wizardConfig, setWizardConfig] = useState<{
+    open: boolean;
+    step: WizardScreen;
+    delivery: Delivery | null;
+  }>({ open: false, step: 1, delivery: null });
   const [assignTarget, setAssignTarget] = useState<Delivery | null>(null);
   const [sendDetailsTarget, setSendDetailsTarget] = useState<Delivery | null>(null);
   const [failTarget, setFailTarget] = useState<Delivery | null>(null);
@@ -812,6 +823,30 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           </button>
                         )}
 
+                      {d.orderId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setWizardConfig({
+                              open: true,
+                              step:
+                                d.status === 'unassigned' || d.status === 'expired'
+                                  ? 3
+                                  : d.paymentVerificationStatus === 'awaiting_verification' ||
+                                      !evaluateExternalDispatchGate(d).allowed
+                                    ? 4
+                                    : 5,
+                              delivery: d,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F]"
+                        >
+                          {d.paymentVerificationStatus === 'awaiting_verification'
+                            ? 'Verify Payment'
+                            : 'Workflow'}
+                        </button>
+                      )}
+
                       {canAssign && (
                         <button
                           type="button"
@@ -1256,14 +1291,27 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
         </div>
       </PageLayoutShell>
 
-      {/* Create Delivery Modal */}
-      <CreateDeliveryModal
-        open={createOpen}
-        customers={customers}
-        onClose={() => setCreateOpen(false)}
-        onSave={async (d) => {
-          await saveDelivery({ ...d, businessId: workspaceId, createdBy: user?.uid || 'local' });
+      {/* Guided Order-to-Delivery Wizard (replaces standalone orphan delivery creation) */}
+      <GuidedOrderDeliveryWizard
+        open={createOpen || wizardConfig.open}
+        onClose={() => {
           setCreateOpen(false);
+          setWizardConfig({ open: false, step: 1, delivery: null });
+        }}
+        initialStep={wizardConfig.open ? wizardConfig.step : 1}
+        initialDelivery={wizardConfig.delivery}
+        initialOrder={
+          wizardConfig.delivery?.orderId
+            ? orders.find((o) => o.id === wizardConfig.delivery?.orderId) || null
+            : null
+        }
+        initialCustomer={
+          wizardConfig.delivery
+            ? customers.find((c) => c.id === wizardConfig.delivery?.customerId) || null
+            : null
+        }
+        onCompleted={(d) => {
+          setStatusMessage(`${d.deliveryNumber}: ${DELIVERY_STATUS_LABELS[d.status]}`);
         }}
       />
 

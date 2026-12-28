@@ -163,8 +163,21 @@ export interface BusinessProfile {
     tiktok?: string;
   };
   communicationSettings?: BusinessCommunicationSettings;
+  mpesaSettings?: BusinessMpesaSettings;
   updatedAt: number;
   updatedBy: string;
+}
+
+export interface BusinessMpesaSettings {
+  mode: 'till' | 'paybill' | 'both' | 'none';
+  tillNumber?: string;
+  paybillNumber?: string;
+  paybillAccountPrefix?: string;
+  accountDisplayName?: string;
+  /** External verification API status — false unless a verified server-side Daraja integration is configured */
+  autoVerifyEnabled?: boolean;
+  externalRiderAdvanceRequired?: boolean; // Defaults to true
+  updatedAt?: number;
 }
 
 export interface BusinessCommunicationSettings {
@@ -430,6 +443,11 @@ export interface Product {
 
 export type PaymentStatus = 'paid' | 'partial' | 'unpaid';
 export type PaymentMethod = 'cash' | 'mpesa' | 'bank_transfer' | 'credit' | 'other';
+export type PaymentVerificationStatus =
+  | 'unverified'
+  | 'awaiting_verification'
+  | 'verified'
+  | 'rejected';
 
 export interface PaymentRecord {
   id: string; // Idempotent payment ID to prevent duplicates on retry
@@ -446,7 +464,30 @@ export interface PaymentRecord {
   saleId?: string | null;
   deliveryId?: string | null;
   source?: 'order' | 'sale' | 'pos' | 'delivery' | 'manual';
-  verificationType: 'manual'; // Always explicit: manual recording != live M-Pesa API verification
+  verificationType: 'manual' | 'trusted_api'; // Manual recording or typed reference != live M-Pesa API verification
+  verificationStatus?: PaymentVerificationStatus;
+  verifiedByUid?: string | null;
+  verifiedByName?: string | null;
+  verifiedAt?: number | null;
+  rejectionReason?: string | null;
+  paidDirectlyToBusiness?: boolean;
+}
+
+export type HistoricalCostStatus = 'recorded' | 'missing' | 'adjusted';
+
+export interface HistoricalCostAdjustment {
+  id: string;
+  saleId: string;
+  lineItemId: string;
+  productId: string | null;
+  productName: string;
+  quantity: number;
+  previousUnitCostMinor: number | null;
+  newUnitCostMinor: number;
+  reason: string;
+  adjustedByUid: string;
+  adjustedByName: string;
+  adjustedAt: number;
 }
 
 export interface SaleLineItem {
@@ -458,6 +499,14 @@ export interface SaleLineItem {
   quantity: number;
   unitPriceMinor: number;
   unitCostMinorSnapshot?: number | null; // Historical unit cost snapshot at time of sale (null if unknown)
+  /** Preserved original snapshot before the first historical cost adjustment (null if originally missing) */
+  originalUnitCostMinorSnapshot?: number | null;
+  /** Accounting-only adjusted historical unit cost (never alters product purchase cost or inventory) */
+  adjustedUnitCostMinor?: number | null;
+  costAdjustedAt?: number | null;
+  costAdjustedBy?: string | null;
+  costAdjustedByName?: string | null;
+  costAdjustmentReason?: string | null;
   discountMinor?: number;
   lineTotalMinor: number;
 }
@@ -491,7 +540,13 @@ export interface Sale {
   convertedAt?: number | null;
   convertedBy?: string | null;
   inventoryDeducted?: boolean;
-  missingCostFlag?: boolean; // True when one or more items lack a recorded purchase cost snapshot
+  missingCostFlag?: boolean; // True when one or more items lack a recorded or adjusted historical cost
+  hasMissingCost?: boolean;
+  missingCostItemCount?: number;
+  costAdjustmentHistory?: HistoricalCostAdjustment[];
+  /** Actual business transaction timestamp (falls back to createdAt for existing records) */
+  saleDate?: number;
+  createdByName?: string;
   notes: string;
   createdBy: string;
   createdAt: number;
@@ -546,11 +601,15 @@ export const EXPENSE_CATEGORIES = [
 
 export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
 
+export type ExpenseScope = 'business' | 'personal';
+
 export interface Expense {
   id: string;
   businessId: string;
   name: string;
   category: ExpenseCategory;
+  /** Defaults to 'business' when absent so legacy records remain operating expenses */
+  expenseScope?: ExpenseScope;
   amountMinor: number;
   expenseDate: number; // Epoch ms
   paymentMethod: PaymentMethod;
@@ -624,7 +683,9 @@ export interface Order {
   totalMinor: number;
   amountPaidMinor?: number;
   paymentStatus?: PaymentStatus;
+  paymentVerificationStatus?: PaymentVerificationStatus;
   paymentHistory?: PaymentRecord[];
+  deliveryInstructions?: string;
   status: OrderStatus;
   deliveryRequired: boolean;
   deliveryId: string | null;
@@ -639,6 +700,8 @@ export interface Order {
   cancelReason?: string | null;
   deliveryCompletedAt?: number | null;
   inventoryDeducted?: boolean;
+  /** Actual business order timestamp (falls back to createdAt for existing records) */
+  orderDate?: number;
   notes: string;
   createdBy: string;
   createdAt: number;
@@ -649,16 +712,23 @@ export interface Order {
 
 export type DeliveryStatus =
   | 'unassigned'
+  | 'offered'
   | 'assigned'
   | 'pending_acceptance'
   | 'accepted'
   | 'in_progress'
+  | 'arrived'
+  | 'handover_confirmed'
+  | 'payment_pending_verification'
   | 'completed'
+  | 'failed'
   | 'cancelled'
   | 'expired'
   | 'reassigned';
 
-export type AssignmentMode = 'owner_self' | 'specific_rider' | 'auto_broadcast';
+export type AssignmentMode = 'owner_self' | 'specific_rider' | 'auto_broadcast' | 'external_rider';
+
+export type RiderRelationship = 'owner_self' | 'internal_member' | 'external_rider';
 
 export type DeliveryOutcome =
   | 'completed'
@@ -671,6 +741,8 @@ export type DeliveryCollectionOutcome =
   | 'partial'
   | 'none'
   | 'already_paid'
+  | 'paid_direct_to_business'
+  | 'awaiting_verification'
   | 'refused';
 
 export interface DeliveryCollectionRecord {
@@ -688,9 +760,68 @@ export interface DeliveryCollectionRecord {
   recordedBy: string;
   recordedByName: string;
   recordedAt: number;
-  verificationType: 'manual';
+  verificationType: 'manual' | 'trusted_api';
+  verificationStatus?: PaymentVerificationStatus;
+  paidDirectlyToBusiness?: boolean;
   reconciledAt?: number | null;
   reconciledSaleId?: string | null;
+}
+
+/**
+ * Privacy-safe independent (external) rider catalog profile.
+ * Never stores raw email, phone number, private financials, or business records.
+ */
+export interface ExternalRiderProfile {
+  uid: string;
+  displayName: string;
+  vehicleType: 'motorbike' | 'bicycle' | 'car' | 'van' | 'foot';
+  serviceAreas: string[];
+  baseDeliveryFeeMinor: number;
+  verified: boolean;
+  availabilityState: RiderAvailabilityState;
+  completedDeliveries: number;
+  updatedAt: number;
+}
+
+export type ExternalOfferStatus = 'offered' | 'accepted' | 'declined' | 'expired' | 'cancelled';
+
+/**
+ * Minimal privacy-safe delivery offer sent to a specific independent rider.
+ * Contains NO product list, order financials, or full customer contact details until accepted.
+ */
+export interface ExternalDeliveryOffer {
+  id: string;
+  businessId: string;
+  businessName: string;
+  deliveryId: string;
+  deliveryNumber: string;
+  orderId: string | null;
+  orderNumber: string | null;
+  externalRiderUid: string;
+  externalRiderName: string;
+  customerFirstNameOrLabel: string;
+  neighbourhood: string;
+  landmark: string;
+  instructions: string;
+  deliveryFeeMinor: number;
+  requiresAdvancePayment: true;
+  advancePaymentVerified: boolean;
+  status: ExternalOfferStatus;
+  expiresAt: number;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: number;
+  respondedAt?: number | null;
+  updatedAt: number;
+  /** Revealed ONLY after the external rider explicitly accepts the offer */
+  acceptedDestination?: {
+    customerName: string;
+    customerPhone: string;
+    address: string;
+    latitude: number;
+    longitude: number;
+    pinLabel: string;
+  } | null;
 }
 
 export interface Delivery {
@@ -710,9 +841,18 @@ export interface Delivery {
   instructions: string;
   status: DeliveryStatus;
   assignmentMode: AssignmentMode | null;
+  riderRelation?: RiderRelationship | null;
   assignedToUid: string | null;
   assignedToName: string | null;
   assignedToRole: MemberRole | null;
+  externalRiderUid?: string | null;
+  externalOfferId?: string | null;
+  deliveryFeeMinor?: number | null;
+  deliveryFeeExpenseId?: string | null;
+  requiresAdvancePayment?: boolean;
+  advancePaymentVerified?: boolean;
+  paymentVerificationStatus?: PaymentVerificationStatus;
+  dispatchBlockedReason?: string | null;
   activeDispatchId: string | null;
   scheduledAt: number | null;
   acceptedAt: number | null;
@@ -747,7 +887,23 @@ export interface DeliveryAssignmentHistory {
   id: string;
   businessId: string;
   deliveryId: string;
-  action: 'assigned' | 'accepted' | 'declined' | 'expired' | 'reassigned' | 'owner_self' | 'started' | 'completed' | 'cancelled';
+  action:
+    | 'assigned'
+    | 'offered'
+    | 'accepted'
+    | 'declined'
+    | 'expired'
+    | 'reassigned'
+    | 'owner_self'
+    | 'started'
+    | 'arrived'
+    | 'handover_confirmed'
+    | 'payment_submitted'
+    | 'payment_verified'
+    | 'payment_rejected'
+    | 'completed'
+    | 'failed'
+    | 'cancelled';
   mode: AssignmentMode | null;
   actorUid: string;
   actorName: string;
@@ -883,7 +1039,9 @@ export interface OperationalNotification {
   targetUid: string | 'owners';
   type:
     | 'delivery_request'
+    | 'delivery_offered'
     | 'delivery_accepted'
+    | 'delivery_declined'
     | 'delivery_assigned'
     | 'delivery_reassigned'
     | 'delivery_started'
@@ -897,6 +1055,10 @@ export interface OperationalNotification {
     | 'order_cancelled'
     | 'order_refunded'
     | 'payment_recorded'
+    | 'payment_submitted'
+    | 'payment_verified'
+    | 'payment_rejected'
+    | 'reconciliation_required'
     | 'reconciliation_completed'
     | 'reconciliation_attention'
     | 'low_stock'

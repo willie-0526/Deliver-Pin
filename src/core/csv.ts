@@ -7,6 +7,7 @@
  * - Flags missing historical purchase costs (NEVER invents profit or cost values)
  */
 
+import { isValidDateKey, parseDateInputToNairobiMs } from './datePeriods';
 import { parseMoneyToMinor } from './money';
 import type {
   CsvImportEntityType,
@@ -569,15 +570,23 @@ export function validateHistoricalSalesCsvRows(
     }
 
     const first = groupRows[0].values;
-    const parsedDate = first.sale_date ? Date.parse(first.sale_date) : Date.now();
-    const saleTimestamp = Number.isFinite(parsedDate) ? parsedDate : Date.now();
-    if (first.sale_date && !Number.isFinite(Date.parse(first.sale_date))) {
-      issues.push({
-        rowNumber: groupRows[0].rowNumber,
-        field: 'sale_date',
-        severity: 'warning',
-        message: `Invalid date "${first.sale_date}" on "${ref}"; defaulted to import time.`,
-      });
+    let saleTimestamp = Date.now();
+    if (first.sale_date) {
+      if (isValidDateKey(first.sale_date)) {
+        saleTimestamp = parseDateInputToNairobiMs(first.sale_date, 'midday');
+      } else {
+        const parsedDate = Date.parse(first.sale_date);
+        if (Number.isFinite(parsedDate)) {
+          saleTimestamp = parsedDate;
+        } else {
+          issues.push({
+            rowNumber: groupRows[0].rowNumber,
+            field: 'sale_date',
+            severity: 'warning',
+            message: `Invalid date "${first.sale_date}" on "${ref}"; defaulted to import time.`,
+          });
+        }
+      }
     }
 
     const items: SaleLineItem[] = [];
@@ -697,6 +706,9 @@ export function validateHistoricalSalesCsvRows(
           : [],
       source: 'csv_import',
       missingCostFlag: missingCost,
+      hasMissingCost: missingCost,
+      missingCostItemCount: items.filter((it) => it.unitCostMinorSnapshot === null || it.unitCostMinorSnapshot === undefined).length,
+      saleDate: saleTimestamp,
       notes: first.notes || 'Imported via CSV',
       createdBy: actorUid,
       createdAt: saleTimestamp,

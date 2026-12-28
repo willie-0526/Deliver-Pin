@@ -1,11 +1,35 @@
-import React, { useMemo, useState } from 'react';
-import { Image as ImageIcon, Plus, Receipt, Search, Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Image as ImageIcon, Plus, Receipt, Search, Trash2, X } from 'lucide-react';
+import { DatePeriodFilter } from '../../components/DatePeriodFilter';
 import { GlassSelect } from '../../components/GlassSelect';
+import {
+  DEFAULT_LIST_PAGE_SIZE,
+  ListPagination,
+  paginateItems,
+} from '../../components/ListPagination';
 import { ModalSheet } from '../../components/ModalSheet';
 import { useApp } from '../../core/AppContext';
+import {
+  formatNairobiDateTime,
+  getExpenseTransactionDate,
+  getNairobiDateKey,
+  getTodayNairobiDateKey,
+  isTimestampInPeriod,
+  jumpToCurrentPeriod,
+  parseDateInputToNairobiMs,
+  type DatePeriod,
+} from '../../core/datePeriods';
+import { getExpenseScope } from '../../core/financials';
 import { formatMoney, parseMoneyToMinor } from '../../core/money';
-import { EXPENSE_CATEGORIES, type Expense, type ExpenseCategory, type PaymentMethod } from '../../core/types';
+import {
+  EXPENSE_CATEGORIES,
+  type Expense,
+  type ExpenseCategory,
+  type ExpenseScope,
+  type PaymentMethod,
+} from '../../core/types';
 import { generateId } from '../../core/validation';
+import { ExpenseDetailsModal } from './ExpenseDetailsModal';
 
 async function compressReceiptToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -36,22 +60,33 @@ async function compressReceiptToDataUrl(file: File): Promise<string> {
   });
 }
 
-export const ExpensesView: React.FC = () => {
+interface ExpensesViewProps {
+  period?: DatePeriod;
+  onChangePeriod?: (next: DatePeriod) => void;
+}
+
+export const ExpensesView: React.FC<ExpensesViewProps> = ({ period, onChangePeriod }) => {
   const { workspaceId, user, expenses, permissions, isOwner, saveExpense } = useApp();
   const canManage = isOwner || permissions.canManageExpenses;
 
+  const [localPeriod, setLocalPeriod] = useState<DatePeriod>(() => jumpToCurrentPeriod('monthly'));
+  const activePeriod = period ?? localPeriod;
+  const setActivePeriod = onChangePeriod ?? setLocalPeriod;
+
   const [search, setSearch] = useState('');
+  const [scopeFilter, setScopeFilter] = useState<'all' | ExpenseScope>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | ExpenseCategory>('all');
-  const [monthFilter, setMonthFilter] = useState('all');
+  const [page, setPage] = useState(1);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Expense | null>(null);
-  const [receiptPreview, setReceiptPreview] = useState<Expense | null>(null);
+  const [detailExpenseId, setDetailExpenseId] = useState<string | null>(null);
 
   const [name, setName] = useState('');
+  const [expenseScope, setExpenseScope] = useState<ExpenseScope>('business');
   const [category, setCategory] = useState<ExpenseCategory>('Transport');
   const [amountKes, setAmountKes] = useState('');
-  const [dateStr, setDateStr] = useState(() => new Date().toISOString().slice(0, 10));
+  const [dateStr, setDateStr] = useState(() => getTodayNairobiDateKey());
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [supplier, setSupplier] = useState('');
   const [referenceNumber, setReferenceNumber] = useState('');
@@ -61,42 +96,48 @@ export const ExpensesView: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const monthOptions = useMemo(() => {
-    const months = new Set<string>();
-    for (const e of expenses) {
-      months.add(new Date(e.expenseDate).toISOString().slice(0, 7));
-    }
-    return [...months].sort().reverse();
-  }, [expenses]);
+  const detailExpense = useMemo(
+    () => (detailExpenseId ? expenses.find((e) => e.id === detailExpenseId) || null : null),
+    [expenses, detailExpenseId]
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return expenses.filter((e) => {
-      if (categoryFilter !== 'all' && e.category !== categoryFilter) return false;
-      if (monthFilter !== 'all' && new Date(e.expenseDate).toISOString().slice(0, 7) !== monthFilter) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        e.name.toLowerCase().includes(q) ||
-        e.supplier.toLowerCase().includes(q) ||
-        e.referenceNumber.toLowerCase().includes(q) ||
-        e.category.toLowerCase().includes(q)
-      );
-    });
-  }, [expenses, search, categoryFilter, monthFilter]);
+    return expenses
+      .filter((e) => {
+        if (scopeFilter !== 'all' && getExpenseScope(e) !== scopeFilter) return false;
+        if (categoryFilter !== 'all' && e.category !== categoryFilter) return false;
+        if (!isTimestampInPeriod(getExpenseTransactionDate(e), activePeriod)) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          e.name.toLowerCase().includes(q) ||
+          e.supplier.toLowerCase().includes(q) ||
+          e.referenceNumber.toLowerCase().includes(q) ||
+          e.category.toLowerCase().includes(q) ||
+          e.description.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => getExpenseTransactionDate(b) - getExpenseTransactionDate(a));
+  }, [expenses, search, scopeFilter, categoryFilter, activePeriod]);
 
-  const filteredTotalMinor = useMemo(
-    () => filtered.reduce((sum, e) => sum + Math.max(0, e.amountMinor), 0),
-    [filtered]
+  useEffect(() => {
+    setPage(1);
+  }, [search, scopeFilter, categoryFilter, activePeriod.startDateKey, activePeriod.endDateKey]);
+
+  const pagedExpenses = useMemo(
+    () => paginateItems(filtered, page, DEFAULT_LIST_PAGE_SIZE),
+    [filtered, page]
   );
 
   const openCreate = () => {
     setEditing(null);
     setName('');
+    setExpenseScope(scopeFilter === 'personal' ? 'personal' : 'business');
     setCategory('Transport');
     setAmountKes('');
-    setDateStr(new Date().toISOString().slice(0, 10));
+    setDateStr(getTodayNairobiDateKey());
     setPaymentMethod('cash');
     setSupplier('');
     setReferenceNumber('');
@@ -108,11 +149,13 @@ export const ExpensesView: React.FC = () => {
   };
 
   const openEdit = (exp: Expense) => {
+    setDetailExpenseId(null);
     setEditing(exp);
     setName(exp.name);
+    setExpenseScope(getExpenseScope(exp));
     setCategory(exp.category);
     setAmountKes((exp.amountMinor / 100).toFixed(2));
-    setDateStr(new Date(exp.expenseDate).toISOString().slice(0, 10));
+    setDateStr(getNairobiDateKey(getExpenseTransactionDate(exp)));
     setPaymentMethod(exp.paymentMethod);
     setSupplier(exp.supplier);
     setReferenceNumber(exp.referenceNumber);
@@ -148,7 +191,7 @@ export const ExpensesView: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
-      setError('Expense name is required.');
+      setError('Expense description is required.');
       return;
     }
     const amtMinor = parseMoneyToMinor(amountKes);
@@ -156,10 +199,8 @@ export const ExpensesView: React.FC = () => {
       setError('Enter a valid amount greater than KES 0.');
       return;
     }
-    const parsedDate = Date.parse(dateStr);
-    const expenseDate = Number.isFinite(parsedDate) ? parsedDate : Date.now();
+    const expenseDate = parseDateInputToNairobiMs(dateStr, 'midday');
 
-    // Duplicate reference warning/guard when creating new expense
     if (
       !editing &&
       referenceNumber.trim() &&
@@ -182,6 +223,7 @@ export const ExpensesView: React.FC = () => {
         id: editing?.id || generateId('exp'),
         businessId: workspaceId,
         name: name.trim(),
+        expenseScope,
         category,
         amountMinor: amtMinor,
         expenseDate,
@@ -208,43 +250,64 @@ export const ExpensesView: React.FC = () => {
   const handleSoftDelete = async (exp: Expense) => {
     await saveExpense({ ...exp, deletedAt: Date.now() });
     setModalOpen(false);
+    setDetailExpenseId(null);
   };
 
   return (
-    <div className="space-y-4">
-      <div className="rounded-[24px] dp-glass-prominent p-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <p className="text-[0.6875rem] font-semibold text-slate-500 uppercase tracking-wider">
-            Filtered Expenses Total ({filtered.length})
-          </p>
-          <p className="text-2xl font-bold text-[#0A1C3F] tabular-nums mt-0.5">
-            {formatMoney(filteredTotalMinor)}
-          </p>
-        </div>
-        {canManage && (
-          <button
-            type="button"
-            onClick={openCreate}
-            className="min-h-[42px] px-5 rounded-full dp-glass-orange-cta text-xs font-bold inline-flex items-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" />
-            Add Expense
-          </button>
-        )}
-      </div>
+    <div className="space-y-3.5">
+      <DatePeriodFilter
+        period={activePeriod}
+        onChange={setActivePeriod}
+        trailing={
+          canManage ? (
+            <button
+              type="button"
+              onClick={openCreate}
+              className="min-h-[36px] px-4 rounded-full dp-glass-orange-cta text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Expense
+            </button>
+          ) : undefined
+        }
+      />
 
-      <div className="grid sm:grid-cols-3 gap-2.5">
+      {/* Minimalist Toolbar matching Inventory benchmark */}
+      <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_170px_170px] gap-2">
         <div className="relative">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
-            type="text"
+            type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search expense, supplier, ref…"
-            className="w-full h-11 pl-10 pr-4 rounded-full dp-glass-input text-xs"
+            placeholder="Search description, ref, supplier…"
+            aria-label="Search expenses"
+            className="w-full h-10 pl-10 pr-9 rounded-full dp-glass-input text-xs"
           />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              aria-label="Clear expense search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full dp-glass-control flex items-center justify-center"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
         <GlassSelect
+          size="sm"
+          value={scopeFilter}
+          onChange={(v) => setScopeFilter(v as 'all' | ExpenseScope)}
+          options={[
+            { value: 'all', label: 'All types' },
+            { value: 'business', label: 'Business expenses' },
+            { value: 'personal', label: 'Personal expenses' },
+          ]}
+          ariaLabel="Filter by expense type"
+        />
+        <GlassSelect
+          size="sm"
           value={categoryFilter}
           onChange={(v) => setCategoryFilter(v as 'all' | ExpenseCategory)}
           options={[
@@ -253,86 +316,97 @@ export const ExpensesView: React.FC = () => {
           ]}
           ariaLabel="Filter by expense category"
         />
-        <GlassSelect
-          value={monthFilter}
-          onChange={setMonthFilter}
-          options={[
-            { value: 'all', label: 'All months' },
-            ...monthOptions.map((m) => ({ value: m, label: m })),
-          ]}
-          ariaLabel="Filter by month"
-        />
       </div>
 
+      {/* Minimalist Transaction List (summaries live in Reports) */}
       {filtered.length === 0 ? (
         <div className="rounded-[24px] dp-glass-regular py-10 px-4 text-center space-y-2">
           <Receipt className="w-7 h-7 mx-auto text-slate-400" />
-          <p className="text-sm font-bold text-[#0A1C3F]">No expenses recorded yet</p>
-          <p className="text-xs text-slate-500">
-            Log rent, fuel, transport, utilities, salaries, and other operating costs to track real operating profit.
+          <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">
+            No expenses in {activePeriod.label}
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Record business operating expenses or personal expenses separately.
           </p>
         </div>
       ) : (
-        <div className="rounded-[24px] dp-glass-regular divide-y divide-slate-100 overflow-hidden">
-          {filtered.map((exp) => (
-            <div key={exp.id} className="px-4 py-3 flex items-center justify-between gap-3 text-xs">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <p className="font-bold text-[#0A1C3F] truncate">{exp.name}</p>
-                  <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[0.625rem] font-semibold">
-                    {exp.category}
-                  </span>
-                </div>
-                <p className="text-slate-500 mt-0.5">
-                  {new Date(exp.expenseDate).toLocaleDateString('en-KE', { dateStyle: 'medium' })} ·{' '}
-                  {exp.paymentMethod.replace('_', ' ')}
-                  {exp.supplier ? ` · ${exp.supplier}` : ''}
-                  {exp.referenceNumber ? ` · Ref: ${exp.referenceNumber}` : ''}
-                </p>
-                {exp.description && <p className="text-slate-600 mt-0.5 truncate">{exp.description}</p>}
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {exp.receiptDataUrl && (
-                  <button
-                    type="button"
-                    onClick={() => setReceiptPreview(exp)}
-                    className="p-2 rounded-full dp-glass-control text-[#0A1C3F]"
-                    title="View receipt"
-                    aria-label="View receipt"
-                  >
-                    <ImageIcon className="w-4 h-4" />
-                  </button>
-                )}
-                <div className="text-right">
-                  <p className="text-sm font-bold text-[#0A1C3F] tabular-nums">
-                    {formatMoney(exp.amountMinor)}
-                  </p>
-                  {canManage && (
+        <div className="space-y-3">
+          <div className="rounded-[24px] dp-glass-regular divide-y divide-slate-200/50 dark:divide-white/10 overflow-hidden">
+            {pagedExpenses.map((exp) => {
+              const scope = getExpenseScope(exp);
+              const refLabel = exp.referenceNumber || exp.id.slice(-6).toUpperCase();
+              return (
+                <div key={exp.id} className="px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-semibold text-[#0A1C3F] dark:text-slate-100 truncate">
+                      {exp.name}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate tabular-nums">
+                      <span className="font-mono">{refLabel}</span> ·{' '}
+                      {formatNairobiDateTime(getExpenseTransactionDate(exp), { includeTime: false })} ·{' '}
+                      {exp.category} · {scope === 'personal' ? 'Personal' : 'Business'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100 tabular-nums">
+                      {formatMoney(exp.amountMinor)}
+                    </p>
                     <button
                       type="button"
-                      onClick={() => openEdit(exp)}
-                      className="text-[0.6875rem] font-semibold text-[#FF6B00] hover:underline"
+                      onClick={() => setDetailExpenseId(exp.id)}
+                      className="min-h-[34px] px-3 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] dark:text-slate-100"
                     >
-                      Edit
+                      Details
                     </button>
-                  )}
+                  </div>
                 </div>
-              </div>
-            </div>
-          ))}
+              );
+            })}
+          </div>
+          <ListPagination
+            page={page}
+            pageSize={DEFAULT_LIST_PAGE_SIZE}
+            totalItems={filtered.length}
+            onPageChange={setPage}
+          />
         </div>
       )}
+
+      <ExpenseDetailsModal
+        open={Boolean(detailExpense)}
+        expense={detailExpense}
+        canManage={canManage}
+        onClose={() => setDetailExpenseId(null)}
+        onEdit={openEdit}
+        onDelete={(exp) => void handleSoftDelete(exp)}
+      />
 
       <ModalSheet
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? 'Edit Expense' : 'Record Expense'}
-        subtitle="Operating cost entry (separate from sales & inventory purchases)"
+        subtitle="Choose Business (operating cost) or Personal (kept out of business profit)"
         size="md"
       >
         <form onSubmit={handleSubmit} className="space-y-3">
           <div>
-            <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Expense Name *</label>
+            <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">
+              Expense Type
+            </label>
+            <GlassSelect
+              value={expenseScope}
+              onChange={(v) => setExpenseScope(v as ExpenseScope)}
+              options={[
+                { value: 'business', label: 'Business Expense', sublabel: 'Deducted from net business profit' },
+                { value: 'personal', label: 'Personal Expense', sublabel: 'Tracked separately — never reduces business profit' },
+              ]}
+              ariaLabel="Expense type"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">
+              Description / Name *
+            </label>
             <input
               type="text"
               required
@@ -344,7 +418,7 @@ export const ExpensesView: React.FC = () => {
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Category</label>
+              <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">Category</label>
               <GlassSelect
                 value={category}
                 onChange={(v) => setCategory(v as ExpenseCategory)}
@@ -353,7 +427,7 @@ export const ExpensesView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Amount (KES) *</label>
+              <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">Amount (KES) *</label>
               <input
                 type="number"
                 step="0.01"
@@ -368,7 +442,7 @@ export const ExpensesView: React.FC = () => {
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Date</label>
+              <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">Date</label>
               <input
                 type="date"
                 value={dateStr}
@@ -377,7 +451,7 @@ export const ExpensesView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Payment Method</label>
+              <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">Payment Method</label>
               <GlassSelect
                 value={paymentMethod}
                 onChange={(v) => setPaymentMethod(v as PaymentMethod)}
@@ -394,7 +468,7 @@ export const ExpensesView: React.FC = () => {
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Supplier / Payee</label>
+              <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">Supplier / Payee</label>
               <input
                 type="text"
                 value={supplier}
@@ -404,7 +478,7 @@ export const ExpensesView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Reference Number</label>
+              <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">Reference Number</label>
               <input
                 type="text"
                 value={referenceNumber}
@@ -415,7 +489,7 @@ export const ExpensesView: React.FC = () => {
             </div>
           </div>
           <div>
-            <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Description / Notes</label>
+            <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200 mb-1">Notes</label>
             <input
               type="text"
               value={description}
@@ -425,7 +499,9 @@ export const ExpensesView: React.FC = () => {
             />
           </div>
           <div className="space-y-1.5">
-            <label className="block text-xs font-semibold text-[#0A1C3F]">Receipt Attachment (optional)</label>
+            <label className="block text-xs font-semibold text-[#0A1C3F] dark:text-slate-200">
+              Receipt Attachment (optional)
+            </label>
             <label className="inline-flex items-center gap-2 min-h-[40px] px-4 rounded-full dp-glass-control text-xs font-semibold cursor-pointer">
               <ImageIcon className="w-4 h-4" />
               {receiptName ? `Attached: ${receiptName}` : 'Upload compressed receipt image'}
@@ -487,22 +563,6 @@ export const ExpensesView: React.FC = () => {
             </div>
           </div>
         </form>
-      </ModalSheet>
-
-      <ModalSheet
-        open={Boolean(receiptPreview)}
-        onClose={() => setReceiptPreview(null)}
-        title={receiptPreview?.name || 'Receipt'}
-        subtitle={receiptPreview ? formatMoney(receiptPreview.amountMinor) : undefined}
-        size="md"
-      >
-        {receiptPreview?.receiptDataUrl && (
-          <img
-            src={receiptPreview.receiptDataUrl}
-            alt="Expense receipt"
-            className="w-full rounded-2xl border border-slate-200 object-contain max-h-[65dvh]"
-          />
-        )}
       </ModalSheet>
     </div>
   );

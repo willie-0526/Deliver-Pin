@@ -137,8 +137,16 @@
         "customerId": { "type": "string", "maxLength": 128 },
         "status": {
           "type": "string",
-          "enum": ["unassigned", "assigned", "pending_acceptance", "accepted", "in_progress", "completed", "cancelled", "expired", "reassigned"]
-        }
+          "enum": ["unassigned", "offered", "assigned", "pending_acceptance", "accepted", "in_progress", "arrived", "handover_confirmed", "payment_pending_verification", "completed", "failed", "cancelled", "expired", "reassigned"]
+        },
+        "riderRelation": { "type": "string", "enum": ["owner_self", "internal_member", "external_rider"] },
+        "externalRiderUid": { "type": "string", "maxLength": 128 },
+        "externalOfferId": { "type": "string", "maxLength": 128 },
+        "deliveryFeeMinor": { "type": "number" },
+        "deliveryFeeExpenseId": { "type": "string", "maxLength": 128 },
+        "requiresAdvancePayment": { "type": "boolean" },
+        "advancePaymentVerified": { "type": "boolean" },
+        "paymentVerificationStatus": { "type": "string", "enum": ["unverified", "awaiting_verification", "verified", "rejected"] }
       },
       "required": ["id", "businessId", "customerId", "status"]
     },
@@ -158,9 +166,56 @@
         "recordedBy": { "type": "string", "maxLength": 128 },
         "recordedByName": { "type": "string", "maxLength": 160 },
         "recordedAt": { "type": "number" },
-        "verificationType": { "type": "string", "enum": ["manual"] }
+        "verificationType": { "type": "string", "enum": ["manual", "trusted_api"] },
+        "verificationStatus": { "type": "string", "enum": ["unverified", "awaiting_verification", "verified", "rejected"] },
+        "paidDirectlyToBusiness": { "type": "boolean" }
       },
       "required": ["id", "businessId", "deliveryId", "method", "amountMinor", "recordedBy", "recordedAt", "verificationType"]
+    },
+    "ExternalRiderProfile": {
+      "title": "ExternalRiderProfile",
+      "description": "Non-PII directory entry for independent riders available for delivery offers. Self-verification is blocked by rules.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "vehicleType": { "type": "string", "enum": ["motorcycle", "bicycle", "car", "van", "foot", "other"] },
+        "availabilityState": { "type": "string", "enum": ["available", "busy", "unavailable", "offline"] },
+        "baseDeliveryFeeMinor": { "type": "number" },
+        "verified": { "type": "boolean" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "displayName", "availabilityState", "baseDeliveryFeeMinor", "verified", "updatedAt"]
+    },
+    "ExternalDeliveryOffer": {
+      "title": "ExternalDeliveryOffer",
+      "description": "Privacy-minimized delivery offer sent to an external rider. Customer phone, exact GPS, and business financial records are omitted until acceptance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 160 },
+        "deliveryId": { "type": "string", "maxLength": 128 },
+        "deliveryNumber": { "type": "string", "maxLength": 64 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 64 },
+        "externalRiderUid": { "type": "string", "maxLength": 128 },
+        "externalRiderName": { "type": "string", "maxLength": 160 },
+        "customerFirstNameOrLabel": { "type": "string", "maxLength": 120 },
+        "neighbourhood": { "type": "string", "maxLength": 160 },
+        "landmark": { "type": "string", "maxLength": 200 },
+        "instructions": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["offered", "accepted", "declined", "expired", "cancelled", "completed"] },
+        "deliveryFeeMinor": { "type": "number" },
+        "requiresAdvancePayment": { "type": "boolean" },
+        "advancePaymentVerified": { "type": "boolean" },
+        "expiresAt": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "respondedAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "acceptedDestination": { "type": ["object", "null"] }
+      },
+      "required": ["id", "businessId", "deliveryId", "externalRiderUid", "status", "deliveryFeeMinor", "requiresAdvancePayment", "advancePaymentVerified", "expiresAt"]
     },
     "DeliveryDispatch": {
       "title": "DeliveryDispatch",
@@ -314,6 +369,14 @@
     },
     "/notificationDeliveries/{deliveryId}": {
       "description": "Server-only transactional idempotency ledger preventing duplicate push delivery."
+    },
+    "/externalRiders/{riderUid}": {
+      "schema": { "$ref": "#/entities/ExternalRiderProfile" },
+      "description": "Non-PII directory of independent riders eligible for external delivery offers; self-verification prohibited."
+    },
+    "/deliveryOffers/{offerId}": {
+      "schema": { "$ref": "#/entities/ExternalDeliveryOffer" },
+      "description": "Isolated minimal delivery offers for external riders with no access to business products, orders, sales, or customers."
     }
   }
 }
