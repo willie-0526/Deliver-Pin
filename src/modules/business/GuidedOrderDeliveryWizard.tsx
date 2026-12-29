@@ -45,7 +45,7 @@ import {
   getDeterministicPaymentRecordId,
   WORKFLOW_STEP_ORDER,
 } from '../../core/deliveryWorkflow';
-import { formatMoney, parseMajorToMinor } from '../../core/money';
+import { formatMoney, parseMoneyToMinor } from '../../core/money';
 import {
   generateId,
   generateSequenceNumber,
@@ -249,9 +249,9 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
 
   // Screen 2 totals
   const subtotalMinor = orderItems.reduce((sum, i) => sum + i.lineTotalMinor, 0);
-  const discountMinor = Math.min(subtotalMinor, Math.max(0, parseMajorToMinor(discountInput) || 0));
+  const discountMinor = Math.min(subtotalMinor, Math.max(0, parseMoneyToMinor(discountInput) || 0));
   const totalMinor = Math.max(0, subtotalMinor - discountMinor);
-  const initialPaidMinor = Math.min(totalMinor, Math.max(0, parseMajorToMinor(initialPaidInput) || 0));
+  const initialPaidMinor = Math.min(totalMinor, Math.max(0, parseMoneyToMinor(initialPaidInput) || 0));
 
   const orderTrust = useMemo(
     () => (activeOrder ? evaluateOrderPaymentTrust(activeOrder) : null),
@@ -493,7 +493,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
         }
         const feeMinor = Math.max(
           0,
-          parseMajorToMinor(externalFeeInput) ?? selectedExternalRider.baseDeliveryFeeMinor
+          parseMoneyToMinor(externalFeeInput) ?? selectedExternalRider.baseDeliveryFeeMinor
         );
         const res = await createExternalDeliveryOffer({
           delivery: activeDelivery,
@@ -522,7 +522,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
   const handleSubmitPaymentRef = async () => {
     setError(null);
     if (!activeOrder) return;
-    const amtMinor = parseMajorToMinor(payAmountInput);
+    const amtMinor = parseMoneyToMinor(payAmountInput);
     if (!amtMinor || amtMinor <= 0) {
       setError('Enter a valid payment amount.');
       return;
@@ -1127,7 +1127,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
                     <div className="col-span-2">
                       <dt className="text-slate-500">Delivery fee (separate expense)</dt>
                       <dd className="font-bold text-[#0A1C3F]">
-                        {formatMoney(parseMajorToMinor(externalFeeInput) || 0)}
+                        {formatMoney(parseMoneyToMinor(externalFeeInput) || 0)}
                       </dd>
                     </div>
                   )}

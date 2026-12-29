@@ -191,7 +191,7 @@ export function assertValidDeliveryTransition(
   }
 }
 
-export function getRiderRelationship(delivery: Pick<Delivery, 'riderRelation' | 'assignmentMode' | 'assignedToRole'>): RiderRelationship | null {
+export function getRiderRelationship(delivery: Pick<Delivery, 'riderRelation' | 'assignmentMode' | 'assignedToRole' | 'assignedToUid'>): RiderRelationship | null {
   if (delivery.riderRelation) return delivery.riderRelation;
   if (delivery.assignmentMode === 'owner_self' || delivery.assignedToRole === 'owner') return 'owner_self';
   if (delivery.assignmentMode === 'external_rider') return 'external_rider';
