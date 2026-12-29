@@ -12,6 +12,11 @@
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, type DocumentData } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, isQuotaExceededError, OperationType } from './firebase';
 import { localDb } from './localDb';
+import {
+  buildPendingOrderKeySet,
+  isDeliveryBlockedByPendingOrder,
+  makeOrderDependencyKey,
+} from './orderRecovery';
 import type { SyncEntityType, SyncQueueItem } from './types';
 import { generateId } from './validation';
 
@@ -226,6 +231,93 @@ export async function enqueueBusinessSync(
   void triggerSilentSync(businessId);
 }
 
+/**
+ * Enqueues a customer (optional), order, and its linked delivery into the durable
+ * outbox BEFORE triggering a single sync pass so a delivery upload can never race
+ * ahead of its linked order being queued.
+ */
+export async function enqueueOrderAndLinkedDeliverySync(
+  businessId: string,
+  order: { id: string } & Record<string, unknown>,
+  delivery: { id: string } & Record<string, unknown>,
+  customer?: ({ id: string } & Record<string, unknown>) | null
+): Promise<void> {
+  if (!businessId || businessId === 'local') return;
+  const now = Date.now();
+  if (customer) {
+    await localDb.enqueueSync({
+      operationId: generateId('op'),
+      businessId,
+      entityType: 'customers',
+      entityId: customer.id,
+      operation: 'upsert',
+      payload: customer,
+      createdAt: now,
+      attempts: 0,
+      nextRetryAt: 0,
+      lastError: null,
+    });
+  }
+  await localDb.enqueueSync({
+    operationId: generateId('op'),
+    businessId,
+    entityType: 'orders',
+    entityId: order.id,
+    operation: 'upsert',
+    payload: order,
+    createdAt: now + 1,
+    attempts: 0,
+    nextRetryAt: 0,
+    lastError: null,
+  });
+  await localDb.enqueueSync({
+    operationId: generateId('op'),
+    businessId,
+    entityType: 'deliveries',
+    entityId: delivery.id,
+    operation: 'upsert',
+    payload: delivery,
+    createdAt: now + 2,
+    attempts: 0,
+    nextRetryAt: 0,
+    lastError: null,
+  });
+  const count = await localDb.countSyncQueue(businessId);
+  notify(count);
+  void triggerSilentSync(businessId);
+}
+
+/**
+ * Removes pending outbox entries for a specific entity ONLY after an authoritative
+ * cloud transaction has already committed that record (or a newer version of it).
+ */
+export async function removePendingSyncForEntity(
+  businessId: string,
+  entityType: SyncEntityType,
+  entityId: string,
+  maxVersion?: number
+): Promise<void> {
+  if (!businessId || businessId === 'local') return;
+  const queue = await localDb.listSyncQueue(businessId);
+  let removed = false;
+  for (const op of queue) {
+    if (op.entityType !== entityType || op.entityId !== entityId) continue;
+    if (typeof maxVersion === 'number') {
+      const payloadVersion =
+        op.payload && typeof op.payload === 'object' && typeof (op.payload as { version?: unknown }).version === 'number'
+          ? (op.payload as { version: number }).version
+          : 0;
+      if (payloadVersion > maxVersion) continue;
+    }
+    await localDb.removeSyncItem(op.operationId);
+    removed = true;
+  }
+  if (removed) {
+    const count = await localDb.countSyncQueue(businessId);
+    notify(count);
+  }
+}
+
 function queueRerun(businessId?: string): void {
   if (!businessId) {
     pendingRerunAll = true;
@@ -304,6 +396,10 @@ async function runSingleSyncPass(businessId?: string): Promise<void> {
     const now = Date.now();
     let earliestRetry: number | null = null;
     let fatalError: string | null = null;
+    // Track every order that is still pending/deferred/failed/conflicted in this pass.
+    // A delivery linked to any order in this set MUST wait so Firestore never receives
+    // an orphan delivery ahead of its order.
+    const pendingOrderKeys = buildPendingOrderKeySet(ordered);
 
     const recordFatalError = (msg: string) => {
       if (!fatalError) fatalError = msg;
@@ -315,6 +411,24 @@ async function runSingleSyncPass(businessId?: string): Promise<void> {
         continue;
       }
       if (!navigator.onLine || !auth.currentUser) break;
+
+      const orderDep = isDeliveryBlockedByPendingOrder(item, pendingOrderKeys);
+      if (orderDep.blocked && orderDep.orderId) {
+        const currentEarliest: number | null = earliestRetry;
+        const retryAt: number = currentEarliest !== null ? Math.max(now + 2000, Math.min(currentEarliest, now + 15000)) : now + 5000;
+        earliestRetry = currentEarliest !== null ? Math.min(currentEarliest, retryAt) : retryAt;
+        await localDb.enqueueSync({
+          ...item,
+          lastError: formatStructuredSyncError(
+            'waiting-for-order',
+            item.entityType,
+            item.entityId,
+            'write',
+            `Waiting for linked order ${orderDep.orderId} to upload first.`
+          ),
+        });
+        continue;
+      }
 
       if (LOCAL_ONLY_UNTIL_RULES_DEPLOYED.has(item.entityType)) {
         // Keep safely stored locally without triggering repeated permission-denied errors.
@@ -444,6 +558,9 @@ async function runSingleSyncPass(businessId?: string): Promise<void> {
             await localDb.putCustomer(payloadToWrite as never);
           }
           await localDb.removeSyncItem(item.operationId);
+          if (item.entityType === 'orders') {
+            pendingOrderKeys.delete(makeOrderDependencyKey(item.businessId, item.entityId));
+          }
         };
 
         try {

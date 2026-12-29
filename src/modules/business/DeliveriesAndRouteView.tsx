@@ -424,12 +424,13 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     setReconcilingId(d.id);
     try {
       const res = await reconcileDeliveryToOrderAndSale(d.id);
+      const recoveredNote = res.orderRecoveredFromLocal ? ' (recovered missing order from this device)' : '';
       if (res.sale) {
         setStatusMessage(
-          `${d.deliveryNumber} reconciled to ${d.orderNumber || 'order'} → Sale ${res.sale.saleNumber}${res.alreadyConverted ? ' (already converted)' : ''}.`
+          `${d.deliveryNumber} reconciled to ${res.order.orderNumber || d.orderNumber || 'order'}${recoveredNote} → Sale ${res.sale.saleNumber}${res.alreadyConverted ? ' (already converted)' : ''}.`
         );
       } else {
-        setStatusMessage(`${d.deliveryNumber} payments reconciled to ${d.orderNumber || 'order'}.`);
+        setStatusMessage(`${d.deliveryNumber} payments reconciled to ${res.order.orderNumber || d.orderNumber || 'order'}${recoveredNote}.`);
       }
     } catch (err) {
       setStatusMessage(

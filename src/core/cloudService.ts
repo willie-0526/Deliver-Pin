@@ -63,6 +63,10 @@ import {
   getRevokedAssigneeOnReassign,
 } from './deliveryWorkflow';
 import {
+  buildUnrecoverableOrderErrorMessage,
+  validateOrderMatchesDelivery,
+} from './orderRecovery';
+import {
   formatInviteRoleLabel,
   generateInviteCodePair,
   generateInviteTokenPair,
@@ -73,6 +77,34 @@ import {
 } from './invitations';
 import { clampString, generateId, LIMITS } from './validation';
 import { normalizeKenyaE164 } from './phone';
+
+/**
+ * Recursively strips `undefined` properties from plain objects and arrays before
+ * sending payloads to Firestore (`setDoc`, `updateDoc`, `WriteBatch.set/update`,
+ * `Transaction.set/update`), while preserving `null`, primitives, `Date`, and
+ * Firestore `FieldValue` sentinel instances (such as `serverTimestamp()`).
+ */
+export function sanitizeFirestoreData<T>(raw: T): T {
+  if (raw === null || raw === undefined || typeof raw !== 'object') {
+    return raw;
+  }
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((item) => item !== undefined)
+      .map((item) => sanitizeFirestoreData(item)) as unknown as T;
+  }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    return raw;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value !== undefined) {
+      clean[key] = sanitizeFirestoreData(value);
+    }
+  }
+  return clean as T;
+}
 
 export async function upsertUserProfile(user: {
   uid: string;
@@ -1146,7 +1178,11 @@ export async function assignDeliveryOwnerSelf(
         { merge: true }
       );
     }
-    batch.set(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), updated, { merge: true });
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id),
+      sanitizeFirestoreData(updated),
+      { merge: true }
+    );
     batch.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
     batch.set(doc(db, `businesses/${delivery.businessId}/auditEvents`, audit.id), audit);
     await batch.commit();
@@ -1240,7 +1276,7 @@ export async function assignDeliverySpecificRider(
         updatedAt: now,
         version: (delivery.version || 1) + 1,
       };
-      tx.set(deliveryRef, next, { merge: true });
+      tx.set(deliveryRef, sanitizeFirestoreData(next), { merge: true });
       if (member.role === 'rider' || member.hasRiderAccess) {
         tx.set(availRef, { state: 'busy', activeDeliveryId: delivery.id, updatedAt: now }, { merge: true });
       }
@@ -1366,7 +1402,11 @@ export async function broadcastAutomaticDispatch(
       );
     }
     batch.set(doc(db, `businesses/${delivery.businessId}/dispatches`, dispatchId), dispatch);
-    batch.set(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), updatedDelivery, { merge: true });
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id),
+      sanitizeFirestoreData(updatedDelivery),
+      { merge: true }
+    );
 
     const audit: DispatchAuditEvent = {
       id: generateId('aud'),
@@ -1679,7 +1719,11 @@ export async function cancelDelivery(
         status: 'cancelled',
       });
     }
-    batch.set(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), updated, { merge: true });
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id),
+      sanitizeFirestoreData(updated),
+      { merge: true }
+    );
     if (delivery.assignedToRole === 'rider' && delivery.assignedToUid) {
       batch.set(
         doc(db, `businesses/${delivery.businessId}/riderAvailability`, delivery.assignedToUid),
@@ -1744,14 +1788,31 @@ export async function updateRiderDeliveryProgress(
   const updated: Delivery = {
     ...delivery,
     status: nextStatus,
-    acceptedAt: nextStatus === 'accepted' ? (delivery.acceptedAt || now) : delivery.acceptedAt,
-    startedAt: nextStatus === 'in_progress' ? (delivery.startedAt || now) : delivery.startedAt,
-    gpsArrivalAt: nextStatus === 'arrived' ? (delivery.gpsArrivalAt || now) : delivery.gpsArrivalAt,
-    handoverConfirmedAt:
-      nextStatus === 'handover_confirmed'
-        ? (delivery.handoverConfirmedAt || now)
-        : delivery.handoverConfirmedAt,
-    completedAt: nextStatus === 'completed' ? (delivery.completedAt || now) : delivery.completedAt,
+    ...(nextStatus === 'accepted'
+      ? { acceptedAt: delivery.acceptedAt || now }
+      : delivery.acceptedAt !== undefined
+        ? { acceptedAt: delivery.acceptedAt }
+        : {}),
+    ...(nextStatus === 'in_progress'
+      ? { startedAt: delivery.startedAt || now }
+      : delivery.startedAt !== undefined
+        ? { startedAt: delivery.startedAt }
+        : {}),
+    ...(nextStatus === 'arrived'
+      ? { gpsArrivalAt: delivery.gpsArrivalAt || now }
+      : delivery.gpsArrivalAt !== undefined
+        ? { gpsArrivalAt: delivery.gpsArrivalAt }
+        : {}),
+    ...(nextStatus === 'handover_confirmed'
+      ? { handoverConfirmedAt: delivery.handoverConfirmedAt || now }
+      : delivery.handoverConfirmedAt !== undefined
+        ? { handoverConfirmedAt: delivery.handoverConfirmedAt }
+        : {}),
+    ...(nextStatus === 'completed'
+      ? { completedAt: delivery.completedAt || now }
+      : delivery.completedAt !== undefined
+        ? { completedAt: delivery.completedAt }
+        : {}),
     completionNotes: notes !== undefined ? clampString(notes, LIMITS.NOTES_MAX) : delivery.completionNotes,
     recipientConfirmationName:
       recipientConfirmationName !== undefined
@@ -1763,7 +1824,11 @@ export async function updateRiderDeliveryProgress(
 
   try {
     const batch = writeBatch(db);
-    batch.set(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), updated, { merge: true });
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id),
+      sanitizeFirestoreData(updated),
+      { merge: true }
+    );
     if (nextStatus === 'completed' || nextStatus === 'cancelled' || nextStatus === 'failed') {
       if (delivery.assignedToRole === 'rider' && delivery.assignedToUid) {
         batch.set(
@@ -1984,33 +2049,39 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
 
   try {
     const batch = writeBatch(db);
-    batch.update(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), {
-      status: updatedDelivery.status,
-      completedAt: updatedDelivery.completedAt,
-      handoverConfirmedAt: updatedDelivery.handoverConfirmedAt,
-      deliveryOutcome: updatedDelivery.deliveryOutcome,
-      collectionOutcome: updatedDelivery.collectionOutcome,
-      collectedTotalMinor: updatedDelivery.collectedTotalMinor,
-      paymentVerificationStatus: updatedDelivery.paymentVerificationStatus || 'unverified',
-      collectionPendingReconciliation: updatedDelivery.collectionPendingReconciliation,
-      recipientConfirmationName: updatedDelivery.recipientConfirmationName,
-      completionNotes: updatedDelivery.completionNotes,
-      updatedAt: now,
-      version: updatedDelivery.version,
-    });
+    batch.update(
+      doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id),
+      sanitizeFirestoreData({
+        status: updatedDelivery.status,
+        ...(updatedDelivery.completedAt !== undefined ? { completedAt: updatedDelivery.completedAt } : {}),
+        handoverConfirmedAt: updatedDelivery.handoverConfirmedAt,
+        deliveryOutcome: updatedDelivery.deliveryOutcome,
+        collectionOutcome: updatedDelivery.collectionOutcome,
+        collectedTotalMinor: updatedDelivery.collectedTotalMinor,
+        paymentVerificationStatus: updatedDelivery.paymentVerificationStatus || 'unverified',
+        collectionPendingReconciliation: updatedDelivery.collectionPendingReconciliation,
+        recipientConfirmationName: updatedDelivery.recipientConfirmationName,
+        completionNotes: updatedDelivery.completionNotes,
+        updatedAt: now,
+        version: updatedDelivery.version,
+      })
+    );
 
     for (const col of collections) {
-      batch.set(doc(db, `businesses/${delivery.businessId}/deliveryCollections`, col.id), {
-        ...col,
-        businessId: delivery.businessId,
-        deliveryId: delivery.id,
-        orderId: delivery.orderId,
-        customerId: delivery.customerId,
-        recordedBy: actor.uid,
-        recordedByName: actor.name,
-        verificationType: 'manual',
-        verificationStatus: col.verificationStatus || 'awaiting_verification',
-      });
+      batch.set(
+        doc(db, `businesses/${delivery.businessId}/deliveryCollections`, col.id),
+        sanitizeFirestoreData({
+          ...col,
+          businessId: delivery.businessId,
+          deliveryId: delivery.id,
+          orderId: delivery.orderId,
+          customerId: delivery.customerId,
+          recordedBy: actor.uid,
+          recordedByName: actor.name,
+          verificationType: 'manual',
+          verificationStatus: col.verificationStatus || 'awaiting_verification',
+        })
+      );
     }
 
     if (delivery.assignedToRole === 'rider' && delivery.assignedToUid) {
@@ -2168,10 +2239,12 @@ export async function createExternalDeliveryOffer(input: {
         { merge: true }
       );
     }
-    batch.set(doc(db, 'deliveryOffers', offer.id), offer);
-    batch.set(doc(db, `businesses/${input.delivery.businessId}/deliveries`, input.delivery.id), updatedDelivery, {
-      merge: true,
-    });
+    batch.set(doc(db, 'deliveryOffers', offer.id), sanitizeFirestoreData(offer));
+    batch.set(
+      doc(db, `businesses/${input.delivery.businessId}/deliveries`, input.delivery.id),
+      sanitizeFirestoreData(updatedDelivery),
+      { merge: true }
+    );
     const history: DeliveryAssignmentHistory = {
       id: generateId('ah'),
       businessId: input.delivery.businessId,
@@ -2315,6 +2388,7 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
   delivery: Delivery;
   collections: DeliveryCollectionRecord[];
   actor: { uid: string; name: string };
+  localOrderCandidate?: Order | null;
   deductInventory?: boolean;
   products?: Product[];
   existingMovements?: InventoryMovement[];
@@ -2326,6 +2400,7 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
   inventoryMovements: InventoryMovement[];
   updatedProducts: Product[];
   alreadyConverted: boolean;
+  orderRecoveredFromLocal: boolean;
 }> {
   if (!input.delivery.orderId) {
     throw new Error('This delivery is not linked to an order.');
@@ -2338,7 +2413,61 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
   const saleRef = doc(db, `businesses/${businessId}/sales`, saleId);
   const custRef = doc(db, `businesses/${businessId}/customers`, delivery.customerId);
 
-  return runTransaction(db, async (tx) => {
+  const sanitizeForWrite = (raw: unknown): Record<string, unknown> =>
+    sanitizeFirestoreData(raw) as Record<string, unknown>;
+
+  // Pre-check whether the linked order exists in Firestore; if missing, safely recover
+  // the strictly verified local IndexedDB order before starting the atomic transaction.
+  let orderRecoveredFromLocal = false;
+  const preOrderSnap = await getDoc(orderRef);
+  if (!preOrderSnap.exists()) {
+    if (!input.localOrderCandidate) {
+      throw new Error(buildUnrecoverableOrderErrorMessage(orderId, delivery.deliveryNumber));
+    }
+    const validation = validateOrderMatchesDelivery({
+      order: input.localOrderCandidate,
+      delivery,
+      businessId,
+    });
+    if (!validation.ok) {
+      throw new Error(validation.message);
+    }
+    const restoredOrder: Order = {
+      ...input.localOrderCandidate,
+      deliveryRequired: true,
+      deliveryId: input.localOrderCandidate.deliveryId || delivery.id,
+      updatedAt: input.localOrderCandidate.updatedAt || Date.now(),
+      version: Math.max(1, input.localOrderCandidate.version || 1),
+    };
+    try {
+      await setDoc(
+        orderRef,
+        {
+          ...sanitizeForWrite(restoredOrder),
+          serverSyncedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      orderRecoveredFromLocal = true;
+    } catch (restoreErr) {
+      const code =
+        restoreErr && typeof restoreErr === 'object' && 'code' in restoreErr
+          ? String((restoreErr as { code?: unknown }).code || '')
+          : '';
+      if (code.includes('permission')) {
+        throw new Error(
+          `Linked order ${orderId} is on this device, but you need Owner or Orders permission to restore it to the cloud before reconciling. Your delivery record is preserved.`
+        );
+      }
+      throw new Error(
+        `Linked order ${orderId} was found locally but could not be restored to the cloud (${
+          restoreErr instanceof Error ? restoreErr.message : 'network error'
+        }). Your delivery record is preserved — please retry when online.`
+      );
+    }
+  }
+
+  const txResult = await runTransaction(db, async (tx) => {
     const [orderSnap, delSnap, saleSnap, custSnap] = await Promise.all([
       tx.get(orderRef),
       tx.get(delRef),
@@ -2347,11 +2476,26 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
     ]);
 
     if (!orderSnap.exists()) {
-      throw new Error(`Linked order ${orderId} was not found.`);
+      throw new Error(buildUnrecoverableOrderErrorMessage(orderId, delivery.deliveryNumber));
     }
     const serverOrder = orderSnap.data() as Order;
     const serverDel = delSnap.exists() ? (delSnap.data() as Delivery) : delivery;
-    const existingSale = saleSnap.exists() ? (saleSnap.data() as Sale) : null;
+    const serverValidation = validateOrderMatchesDelivery({
+      order: serverOrder,
+      delivery: serverDel,
+      businessId,
+    });
+    if (!serverValidation.ok) {
+      throw new Error(serverValidation.message);
+    }
+
+    const rawExistingSale = saleSnap.exists() ? (saleSnap.data() as Sale) : null;
+    const existingSale =
+      rawExistingSale &&
+      rawExistingSale.businessId === businessId &&
+      rawExistingSale.orderId === serverOrder.id
+        ? rawExistingSale
+        : null;
     const now = Date.now();
 
     // 1. Apply any unapplied delivery collection payments idempotently
@@ -2375,6 +2519,12 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
 
     const orderWithPayments: Order = {
       ...serverOrder,
+      deliveryRequired: true,
+      deliveryId: serverOrder.deliveryId || serverDel.id,
+      // If a deterministic Sale already exists from an interrupted prior attempt, attach its link
+      // so buildConvertedSaleFromOrder returns alreadyConverted: true without creating a duplicate.
+      saleId: serverOrder.saleId || existingSale?.id || null,
+      saleNumber: serverOrder.saleNumber || existingSale?.saleNumber || null,
       paymentHistory: workingPayments,
       amountPaidMinor: workingPaid,
       deliveryCompletedAt: serverDel.completedAt || now,
@@ -2401,6 +2551,7 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
           paymentHistory: workingPayments,
           amountPaidMinor: workingPaid,
           paymentStatus: conversion.order.paymentStatus || conversion.sale.paymentStatus,
+          deliveryId: conversion.sale.deliveryId || serverDel.id,
           updatedAt: totalCustomerBalanceDelta !== 0 ? now : conversion.sale.updatedAt,
           version: totalCustomerBalanceDelta !== 0 ? (conversion.sale.version || 1) + 1 : conversion.sale.version,
         }
@@ -2408,6 +2559,10 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
 
     const finalOrder: Order = {
       ...conversion.order,
+      deliveryRequired: true,
+      deliveryId: conversion.order.deliveryId || serverDel.id,
+      saleId: finalSale.id,
+      saleNumber: finalSale.saleNumber,
       paymentHistory: workingPayments,
       amountPaidMinor: workingPaid,
       updatedAt: now,
@@ -2428,9 +2583,9 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
     };
 
     // 3. Persist writes atomically
-    tx.set(orderRef, finalOrder, { merge: true });
-    tx.set(saleRef, finalSale, { merge: true });
-    tx.set(delRef, finalDelivery, { merge: true });
+    tx.set(orderRef, sanitizeForWrite(finalOrder), { merge: true });
+    tx.set(saleRef, sanitizeForWrite(finalSale), { merge: true });
+    tx.set(delRef, sanitizeForWrite(finalDelivery), { merge: true });
 
     if (totalCustomerBalanceDelta !== 0 && custSnap.exists()) {
       const cust = custSnap.data() as { outstandingBalanceMinor: number; version?: number };
@@ -2442,10 +2597,10 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
     }
 
     for (const mv of conversion.inventoryMovements) {
-      tx.set(doc(db, `businesses/${businessId}/inventoryMovements`, mv.id), mv);
+      tx.set(doc(db, `businesses/${businessId}/inventoryMovements`, mv.id), sanitizeForWrite(mv));
     }
     for (const prod of conversion.updatedProducts) {
-      tx.set(doc(db, `businesses/${businessId}/products`, prod.id), prod, { merge: true });
+      tx.set(doc(db, `businesses/${businessId}/products`, prod.id), sanitizeForWrite(prod), { merge: true });
     }
 
     return {
@@ -2458,6 +2613,11 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
       alreadyConverted: conversion.alreadyConverted,
     };
   });
+
+  return {
+    ...txResult,
+    orderRecoveredFromLocal,
+  };
 }
 
 // --- Push Notification Device Tokens, Preferences & Event Emission ---

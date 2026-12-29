@@ -489,6 +489,10 @@ export const localDb = {
     const rows = await db.getAllFromIndex('orders', 'by-business', businessId);
     return rows.filter((r) => !r.deletedAt).sort((a, b) => b.createdAt - a.createdAt);
   },
+  async getOrder(id: string): Promise<Order | undefined> {
+    const db = await getDb();
+    return db.get('orders', id);
+  },
   async putOrder(order: Order): Promise<void> {
     const db = await getDb();
     await db.put('orders', order);
@@ -537,6 +541,10 @@ export const localDb = {
     const db = await getDb();
     const rows = await db.getAllFromIndex('deliveries', 'by-customer', customerId);
     return rows.filter((r) => !r.deletedAt).sort((a, b) => b.createdAt - a.createdAt);
+  },
+  async getDelivery(id: string): Promise<Delivery | undefined> {
+    const db = await getDb();
+    return db.get('deliveries', id);
   },
   async putDelivery(delivery: Delivery): Promise<void> {
     const db = await getDb();

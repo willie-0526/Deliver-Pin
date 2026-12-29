@@ -107,7 +107,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     saveProduct,
     saveSale,
     saveOrder,
-    saveDelivery,
+    saveOrderWithDelivery,
     convertOrderToSale,
     recordOrderPayment,
     recordSalePayment,
@@ -913,12 +913,15 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
           onClearInitialCustomer?.();
         }}
         onSave={async (order, balanceDeltaMinor, delivery) => {
-          await saveOrder(
-            { ...order, businessId: workspaceId, createdBy: user?.uid || 'local' },
-            balanceDeltaMinor
-          );
+          const orderPayload = { ...order, businessId: workspaceId, createdBy: user?.uid || 'local' };
           if (delivery) {
-            await saveDelivery({ ...delivery, businessId: workspaceId, createdBy: user?.uid || 'local' });
+            await saveOrderWithDelivery(
+              orderPayload,
+              { ...delivery, businessId: workspaceId, createdBy: user?.uid || 'local' },
+              balanceDeltaMinor
+            );
+          } else {
+            await saveOrder(orderPayload, balanceDeltaMinor);
           }
           setOrderModalOpen(false);
           setEditingOrder(null);

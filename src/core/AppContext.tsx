@@ -68,13 +68,19 @@ import {
 } from './photoStorage';
 import {
   enqueueBusinessSync,
+  enqueueOrderAndLinkedDeliverySync,
   getFirestoreErrorCode,
   queueMigratedRecords,
+  removePendingSyncForEntity,
   resolveConflictAndApply,
   subscribeSyncHealth,
   triggerSilentSync,
   type SyncHealth,
 } from './syncEngine';
+import {
+  buildUnrecoverableOrderErrorMessage,
+  validateOrderMatchesDelivery,
+} from './orderRecovery';
 import {
   getRiderAvailabilityId,
   normalizeStaffPermissions,
@@ -295,7 +301,13 @@ interface AppContextValue {
   reconcileDeliveryToOrderAndSale: (
     deliveryId: string,
     options?: { deductInventory?: boolean }
-  ) => Promise<{ order: Order; sale: Sale; delivery: Delivery; alreadyConverted: boolean }>;
+  ) => Promise<{
+    order: Order;
+    sale: Sale;
+    delivery: Delivery;
+    alreadyConverted: boolean;
+    orderRecoveredFromLocal?: boolean;
+  }>;
   submitRiderDeliveryHandover: (input: {
     delivery: Delivery;
     deliveryOutcome: DeliveryOutcome;
@@ -2288,11 +2300,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
       }
       if (bizId !== 'local') {
-        if (updatedCust) {
-          await enqueueBusinessSync(bizId, 'customers', updatedCust.id, updatedCust);
-        }
-        await enqueueBusinessSync(bizId, 'orders', orderRecord.id, orderRecord);
-        await enqueueBusinessSync(bizId, 'deliveries', deliveryRecord.id, deliveryRecord);
+        await enqueueOrderAndLinkedDeliverySync(
+          bizId,
+          orderRecord as unknown as { id: string } & Record<string, unknown>,
+          deliveryRecord as unknown as { id: string } & Record<string, unknown>,
+          updatedCust
+            ? (updatedCust as unknown as { id: string } & Record<string, unknown>)
+            : null
+        );
         if (user?.uid && navigator.onLine && (order.version || 0) === 0) {
           void emitBusinessNotificationEvent({
             businessId: bizId,
@@ -3168,75 +3183,125 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       deliveryId: string,
       options?: { deductInventory?: boolean }
-    ): Promise<{ order: Order; sale: Sale; delivery: Delivery; alreadyConverted: boolean }> => {
+    ): Promise<{
+      order: Order;
+      sale: Sale;
+      delivery: Delivery;
+      alreadyConverted: boolean;
+      orderRecoveredFromLocal?: boolean;
+    }> => {
       const bizId = workspaceId;
       const actor = {
         uid: user?.uid || 'local',
         name: user?.displayName || activeMembership?.displayName || 'Business',
       };
-      const targetDel = deliveries.find((d) => d.id === deliveryId);
+      const targetDel =
+        deliveries.find((d) => d.id === deliveryId) ||
+        (await localDb.getDelivery(deliveryId));
       if (!targetDel) throw new Error('Delivery not found.');
       if (!targetDel.orderId) throw new Error('This delivery is not linked to an order.');
 
       const cols = deliveryCollections.filter((c) => c.deliveryId === deliveryId);
+      const localOrderCandidate =
+        (await localDb.getOrder(targetDel.orderId)) ||
+        orders.find((o) => o.id === targetDel.orderId) ||
+        null;
+
+      const persistReconciliationError = async (errMsg: string) => {
+        const preserved: Delivery = {
+          ...targetDel,
+          reconciliationError: errMsg.slice(0, 400),
+          updatedAt: Date.now(),
+        };
+        await localDb.putDelivery(preserved).catch(() => {});
+        setDeliveries((prev) =>
+          [preserved, ...prev.filter((d) => d.id !== preserved.id)].sort((a, b) => b.createdAt - a.createdAt)
+        );
+      };
 
       // Prefer atomic Firestore transaction when online in a cloud business
       if (bizId !== 'local' && isOnline && user) {
-        const res = await reconcileDeliveryToOrderAndSaleAtomic({
-          businessId: bizId,
-          delivery: targetDel,
-          collections: cols,
-          actor,
-          deductInventory: options?.deductInventory,
-          products,
-          existingMovements: inventoryMovements,
-        });
+        try {
+          const res = await reconcileDeliveryToOrderAndSaleAtomic({
+            businessId: bizId,
+            delivery: targetDel,
+            collections: cols,
+            actor,
+            localOrderCandidate,
+            deductInventory: options?.deductInventory,
+            products,
+            existingMovements: inventoryMovements,
+          });
 
-        const markedCols = cols.map((c) => ({
-          ...c,
-          reconciledAt: res.delivery.reconciledAt || Date.now(),
-          reconciledSaleId: res.sale.id,
-        }));
-        const updatedCust = await localDb.convertOrderToSaleLocalAtomic({
-          order: res.order,
-          sale: res.sale,
-          delivery: res.delivery,
-          collectionsToMarkReconciled: markedCols,
-          customerBalanceDeltaMinor: res.customerBalanceDeltaMinor,
-          movements: res.inventoryMovements,
-          updatedProducts: res.updatedProducts,
-        });
-        setOrders((prev) => [res.order, ...prev.filter((o) => o.id !== res.order.id)].sort((a, b) => b.createdAt - a.createdAt));
-        setSales((prev) => [res.sale, ...prev.filter((s) => s.id !== res.sale.id)].sort((a, b) => b.createdAt - a.createdAt));
-        setDeliveries((prev) => [res.delivery, ...prev.filter((d) => d.id !== res.delivery.id)].sort((a, b) => b.createdAt - a.createdAt));
-        if (markedCols.length > 0) {
-          const map = new Map(markedCols.map((c) => [c.id, c]));
-          setDeliveryCollections((prev) => prev.map((c) => map.get(c.id) || c));
+          const markedCols = cols.map((c) => ({
+            ...c,
+            reconciledAt: res.delivery.reconciledAt || Date.now(),
+            reconciledSaleId: res.sale.id,
+          }));
+          const updatedCust = await localDb.convertOrderToSaleLocalAtomic({
+            order: res.order,
+            sale: res.sale,
+            delivery: res.delivery,
+            collectionsToMarkReconciled: markedCols,
+            customerBalanceDeltaMinor: res.customerBalanceDeltaMinor,
+            movements: res.inventoryMovements,
+            updatedProducts: res.updatedProducts,
+          });
+          // Clear any superseded queued outbox items for the already-committed order/sale/delivery
+          await removePendingSyncForEntity(bizId, 'orders', res.order.id, res.order.version);
+          await removePendingSyncForEntity(bizId, 'sales', res.sale.id, res.sale.version);
+          await removePendingSyncForEntity(bizId, 'deliveries', res.delivery.id, res.delivery.version);
+
+          setOrders((prev) => [res.order, ...prev.filter((o) => o.id !== res.order.id)].sort((a, b) => b.createdAt - a.createdAt));
+          setSales((prev) => [res.sale, ...prev.filter((s) => s.id !== res.sale.id)].sort((a, b) => b.createdAt - a.createdAt));
+          setDeliveries((prev) => [res.delivery, ...prev.filter((d) => d.id !== res.delivery.id)].sort((a, b) => b.createdAt - a.createdAt));
+          if (markedCols.length > 0) {
+            const map = new Map(markedCols.map((c) => [c.id, c]));
+            setDeliveryCollections((prev) => prev.map((c) => map.get(c.id) || c));
+          }
+          if (updatedCust) {
+            setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
+          }
+          if (res.inventoryMovements.length > 0) {
+            const mvIds = new Set(res.inventoryMovements.map((m) => m.id));
+            setInventoryMovements((prev) =>
+              [...res.inventoryMovements, ...prev.filter((m) => !mvIds.has(m.id))].sort((a, b) => b.timestamp - a.timestamp)
+            );
+          }
+          if (res.updatedProducts.length > 0) {
+            const pMap = new Map(res.updatedProducts.map((p) => [p.id, p]));
+            setProducts((prev) => prev.map((p) => pMap.get(p.id) || p).sort((a, b) => a.name.localeCompare(b.name)));
+          }
+          return {
+            order: res.order,
+            sale: res.sale,
+            delivery: res.delivery,
+            alreadyConverted: res.alreadyConverted,
+            orderRecoveredFromLocal: res.orderRecoveredFromLocal,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await persistReconciliationError(msg);
+          throw err;
         }
-        if (updatedCust) {
-          setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
-        }
-        if (res.inventoryMovements.length > 0) {
-          const mvIds = new Set(res.inventoryMovements.map((m) => m.id));
-          setInventoryMovements((prev) =>
-            [...res.inventoryMovements, ...prev.filter((m) => !mvIds.has(m.id))].sort((a, b) => b.timestamp - a.timestamp)
-          );
-        }
-        if (res.updatedProducts.length > 0) {
-          const pMap = new Map(res.updatedProducts.map((p) => [p.id, p]));
-          setProducts((prev) => prev.map((p) => pMap.get(p.id) || p).sort((a, b) => a.name.localeCompare(b.name)));
-        }
-        return {
-          order: res.order,
-          sale: res.sale,
-          delivery: res.delivery,
-          alreadyConverted: res.alreadyConverted,
-        };
       }
 
-      // Offline / local fallback: atomic IndexedDB conversion + queue sync
-      const targetOrder = orders.find((o) => o.id === targetDel.orderId);
-      if (!targetOrder) throw new Error('Linked order not found locally.');
+      // Offline / local fallback: strict link check + atomic IndexedDB conversion + dependency-ordered queue sync
+      if (!localOrderCandidate) {
+        const msg = buildUnrecoverableOrderErrorMessage(targetDel.orderId, targetDel.deliveryNumber);
+        await persistReconciliationError(msg);
+        throw new Error(msg);
+      }
+      const localCheck = validateOrderMatchesDelivery({
+        order: localOrderCandidate,
+        delivery: targetDel,
+        businessId: bizId,
+      });
+      if (!localCheck.ok) {
+        await persistReconciliationError(localCheck.message);
+        throw new Error(localCheck.message);
+      }
+      const targetOrder = localOrderCandidate;
 
       let workingPayments = [...(targetOrder.paymentHistory || [])];
       let workingPaid = targetOrder.amountPaidMinor || 0;
@@ -3256,10 +3321,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalCustomerBalanceDelta += applied.customerBalanceDeltaMinor;
       }
 
-      const existingSale = targetOrder.saleId ? sales.find((s) => s.id === targetOrder.saleId) || null : null;
+      const existingSale = targetOrder.saleId
+        ? sales.find((s) => s.id === targetOrder.saleId) || null
+        : sales.find((s) => s.orderId === targetOrder.id && s.businessId === bizId) || null;
       const conversion = buildConvertedSaleFromOrder({
         order: {
           ...targetOrder,
+          deliveryRequired: true,
+          deliveryId: targetOrder.deliveryId || targetDel.id,
+          saleId: targetOrder.saleId || existingSale?.id || null,
+          saleNumber: targetOrder.saleNumber || existingSale?.saleNumber || null,
           paymentHistory: workingPayments,
           amountPaidMinor: workingPaid,
           deliveryCompletedAt: targetDel.completedAt || Date.now(),
@@ -3283,6 +3354,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         collectionPendingReconciliation: false,
         reconciledAt: Date.now(),
         reconciledSaleId: conversion.sale.id,
+        reconciliationError: null,
         updatedAt: Date.now(),
         version: (targetDel.version || 1) + 1,
       };
@@ -3304,14 +3376,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setOrders((prev) => [conversion.order, ...prev.filter((o) => o.id !== conversion.order.id)].sort((a, b) => b.createdAt - a.createdAt));
       setSales((prev) => [conversion.sale, ...prev.filter((s) => s.id !== conversion.sale.id)].sort((a, b) => b.createdAt - a.createdAt));
       setDeliveries((prev) => [finalDelivery, ...prev.filter((d) => d.id !== finalDelivery.id)].sort((a, b) => b.createdAt - a.createdAt));
+      if (markedCols.length > 0) {
+        const map = new Map(markedCols.map((c) => [c.id, c]));
+        setDeliveryCollections((prev) => prev.map((c) => map.get(c.id) || c));
+      }
       if (updatedCust) {
         setCustomers((prev) => prev.map((c) => (c.id === updatedCust.id ? updatedCust : c)));
       }
+      if (conversion.inventoryMovements.length > 0) {
+        const mvIds = new Set(conversion.inventoryMovements.map((m) => m.id));
+        setInventoryMovements((prev) =>
+          [...conversion.inventoryMovements, ...prev.filter((m) => !mvIds.has(m.id))].sort((a, b) => b.timestamp - a.timestamp)
+        );
+      }
+      if (conversion.updatedProducts.length > 0) {
+        const pMap = new Map(conversion.updatedProducts.map((p) => [p.id, p]));
+        setProducts((prev) => prev.map((p) => pMap.get(p.id) || p).sort((a, b) => a.name.localeCompare(b.name)));
+      }
       if (bizId !== 'local') {
-        await enqueueBusinessSync(bizId, 'orders', conversion.order.id, conversion.order);
+        await enqueueOrderAndLinkedDeliverySync(
+          bizId,
+          conversion.order as unknown as { id: string } & Record<string, unknown>,
+          finalDelivery as unknown as { id: string } & Record<string, unknown>,
+          updatedCust
+            ? (updatedCust as unknown as { id: string } & Record<string, unknown>)
+            : null
+        );
         await enqueueBusinessSync(bizId, 'sales', conversion.sale.id, conversion.sale);
-        await enqueueBusinessSync(bizId, 'deliveries', finalDelivery.id, finalDelivery);
-        if (updatedCust) await enqueueBusinessSync(bizId, 'customers', updatedCust.id, updatedCust);
+        for (const p of conversion.updatedProducts) {
+          await enqueueBusinessSync(bizId, 'products', p.id, p);
+        }
+        for (const mv of conversion.inventoryMovements) {
+          await enqueueBusinessSync(bizId, 'inventoryMovements', mv.id, mv);
+        }
         if (user?.uid && navigator.onLine && !conversion.alreadyConverted) {
           void emitBusinessNotificationEvent({
             businessId: bizId,
@@ -3334,6 +3431,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         sale: conversion.sale,
         delivery: finalDelivery,
         alreadyConverted: conversion.alreadyConverted,
+        orderRecoveredFromLocal: false,
       };
     },
     [workspaceId, user, isOnline, activeMembership?.displayName, deliveries, deliveryCollections, orders, sales, products, inventoryMovements]
