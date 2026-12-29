@@ -1766,12 +1766,24 @@ export async function updateRiderDeliveryProgress(
     | 'cancelled',
   actor: { uid: string; name: string },
   notes?: string,
-  recipientConfirmationName?: string
+  recipientConfirmationName?: string,
+  extra?: { deliveryOutcome?: DeliveryOutcome }
 ): Promise<Delivery> {
   if (!navigator.onLine) {
     throw new Error('You are offline. Updating delivery status requires an active connection for server confirmation.');
   }
   const now = Date.now();
+  // Enforce assignment authorization for rider/execution transitions
+  if (
+    delivery.assignedToUid &&
+    delivery.assignedToUid !== actor.uid &&
+    nextStatus !== 'cancelled'
+  ) {
+    throw new Error(`Only the assigned delivery person can update ${delivery.deliveryNumber} to ${DELIVERY_STATUS_LABELS[nextStatus]}.`);
+  }
+  if (!delivery.assignedToUid && nextStatus !== 'cancelled') {
+    throw new Error(`Delivery ${delivery.deliveryNumber} must be assigned before updating status.`);
+  }
   // Prevent duplicate start events if delivery is already in_progress
   if (nextStatus === 'in_progress' && delivery.status === 'in_progress' && delivery.startedAt) {
     return delivery;
@@ -1813,6 +1825,7 @@ export async function updateRiderDeliveryProgress(
       : delivery.completedAt !== undefined
         ? { completedAt: delivery.completedAt }
         : {}),
+    ...(extra?.deliveryOutcome ? { deliveryOutcome: extra.deliveryOutcome } : {}),
     completionNotes: notes !== undefined ? clampString(notes, LIMITS.NOTES_MAX) : delivery.completionNotes,
     recipientConfirmationName:
       recipientConfirmationName !== undefined
@@ -1829,7 +1842,8 @@ export async function updateRiderDeliveryProgress(
       sanitizeFirestoreData(updated),
       { merge: true }
     );
-    if (nextStatus === 'completed' || nextStatus === 'cancelled' || nextStatus === 'failed') {
+    // Only clear riderAvailability on statuses allowed by currently deployed Firestore rules
+    if (nextStatus === 'completed' || nextStatus === 'cancelled') {
       if (delivery.assignedToRole === 'rider' && delivery.assignedToUid) {
         batch.set(
           doc(db, `businesses/${delivery.businessId}/riderAvailability`, delivery.assignedToUid),
@@ -1867,7 +1881,10 @@ export async function updateRiderDeliveryProgress(
       reason: clampString(notes, 200) || `Status updated to ${DELIVERY_STATUS_LABELS[nextStatus]}.`,
       timestamp: now,
     };
-    batch.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id),
+      sanitizeFirestoreData(history)
+    );
     await batch.commit();
 
     if (nextStatus === 'accepted') {
@@ -1911,6 +1928,83 @@ export async function updateRiderDeliveryProgress(
   }
 }
 
+export async function declineAssignedDelivery(
+  delivery: Delivery,
+  actor: { uid: string; name: string },
+  reason?: string
+): Promise<Delivery> {
+  if (!navigator.onLine) {
+    throw new Error('You are offline. Declining an assigned delivery requires an active connection.');
+  }
+  if (delivery.assignedToUid !== actor.uid) {
+    throw new Error('Only the assigned delivery person can decline this delivery.');
+  }
+  if (!['assigned', 'accepted', 'offered', 'pending_acceptance'].includes(delivery.status)) {
+    throw new Error(`Delivery ${delivery.deliveryNumber} cannot be declined in status ${DELIVERY_STATUS_LABELS[delivery.status]}.`);
+  }
+  const now = Date.now();
+  const updated: Delivery = {
+    ...delivery,
+    status: 'unassigned',
+    assignedToUid: null,
+    assignedToName: null,
+    assignedToRole: null,
+    acceptedAt: null,
+    startedAt: null,
+    updatedAt: now,
+    version: (delivery.version || 1) + 1,
+  };
+  try {
+    const batch = writeBatch(db);
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id),
+      sanitizeFirestoreData(updated),
+      { merge: true }
+    );
+    // Do not clear riderAvailability on 'unassigned' in rider batch — live rules only allow clearing
+    // when delivery status is terminal ('completed'/'cancelled'); owner reassignment resets availability.
+    const history: DeliveryAssignmentHistory = {
+      id: generateId('ah'),
+      businessId: delivery.businessId,
+      deliveryId: delivery.id,
+      action: 'declined',
+      mode: delivery.assignmentMode,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      assigneeUid: null,
+      assigneeName: null,
+      reason: clampString(reason, 200) || `${actor.name} declined assignment. Returned for reassignment.`,
+      timestamp: now,
+    };
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id),
+      sanitizeFirestoreData(history)
+    );
+    await batch.commit();
+
+    void emitBusinessNotificationEvent({
+      businessId: delivery.businessId,
+      actorUid: actor.uid,
+      type: 'delivery_declined',
+      title: `${actor.name} declined ${delivery.deliveryNumber}`,
+      body: 'Returned to Pending Assignment for reassignment.',
+      deliveryId: delivery.id,
+      entityRef: delivery.deliveryNumber,
+    });
+    return updated;
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    const message = error instanceof Error ? error.message : String(error);
+    if (code === 'permission-denied' || /permission[-_ ]denied|missing or insufficient permissions/i.test(message)) {
+      throw new Error(
+        'Cannot decline this delivery until updated Firestore security rules are deployed. Ask the business owner to reassign it.'
+      );
+    }
+    handleFirestoreError(error, OperationType.WRITE, `businesses/${delivery.businessId}/deliveries/${delivery.id}`);
+    throw error;
+  }
+}
+
 export async function saveDeliveryGpsArrival(
   delivery: Delivery,
   arrival: {
@@ -1922,18 +2016,17 @@ export async function saveDeliveryGpsArrival(
     radiusMeters: number;
   }
 ): Promise<Delivery> {
-  // Idempotent: never overwrite first confirmed arrival timestamp
+  // Idempotent: never overwrite first detected arrival timestamp
   if (delivery.gpsArrivalAt) return delivery;
   if (delivery.status === 'completed' || delivery.status === 'cancelled' || delivery.status === 'failed') {
     return delivery;
   }
 
   const now = Date.now();
-  // Never auto-complete on GPS arrival — move only to explicit 'arrived' stage when in transit
-  const nextStatus = delivery.status === 'in_progress' ? 'arrived' : delivery.status;
+  // Do NOT auto-confirm arrival from GPS alone — keep status as-is (`in_progress`) so the
+  // non-dismissible Arrival Confirmation screen persists until explicitly confirmed.
   const updated: Delivery = {
     ...delivery,
-    status: nextStatus,
     arrivalRadiusMeters: arrival.radiusMeters,
     gpsArrivalAt: arrival.arrivedAt,
     gpsArrivalLat: arrival.latitude,
@@ -1949,17 +2042,19 @@ export async function saveDeliveryGpsArrival(
   }
 
   try {
-    await updateDoc(doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id), {
-      status: updated.status,
-      arrivalRadiusMeters: arrival.radiusMeters,
-      gpsArrivalAt: arrival.arrivedAt,
-      gpsArrivalLat: arrival.latitude,
-      gpsArrivalLng: arrival.longitude,
-      gpsArrivalAccuracyMeters: arrival.accuracyMeters,
-      gpsArrivalDistanceMeters: arrival.distanceMeters,
-      updatedAt: now,
-      version: updated.version,
-    });
+    await updateDoc(
+      doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id),
+      sanitizeFirestoreData({
+        arrivalRadiusMeters: arrival.radiusMeters,
+        gpsArrivalAt: arrival.arrivedAt,
+        gpsArrivalLat: arrival.latitude,
+        gpsArrivalLng: arrival.longitude,
+        gpsArrivalAccuracyMeters: arrival.accuracyMeters,
+        gpsArrivalDistanceMeters: arrival.distanceMeters,
+        updatedAt: now,
+        version: updated.version,
+      })
+    );
     void emitBusinessNotificationEvent({
       businessId: delivery.businessId,
       actorUid: delivery.assignedToUid || delivery.createdBy,
@@ -2016,26 +2111,39 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
     (sum, c) => sum + (Number.isFinite(c.amountMinor) && c.amountMinor > 0 ? Math.round(c.amountMinor) : 0),
     0
   );
+  const isOwnerSelf =
+    delivery.riderRelation === 'owner_self' || delivery.assignmentMode === 'owner_self';
   const hasAwaitingVerification =
     collectionOutcome === 'awaiting_verification' ||
-    collections.some((c) => c.verificationStatus === 'awaiting_verification' || (c.method === 'mpesa' && c.amountMinor > 0));
+    collections.some(
+      (c) =>
+        c.verificationStatus === 'awaiting_verification' ||
+        (c.method === 'mpesa' && c.amountMinor > 0 && c.verificationType !== 'trusted_api')
+    );
   const nextStatus: Delivery['status'] = !isCompleted
     ? 'failed'
-    : hasAwaitingVerification || (collectedTotalMinor > 0 && collectionOutcome !== 'already_paid')
+    : hasAwaitingVerification ||
+        (!isOwnerSelf && collectedTotalMinor > 0 && collectionOutcome !== 'already_paid')
       ? 'payment_pending_verification'
       : 'completed';
 
   const updatedDelivery: Delivery = {
     ...delivery,
     status: nextStatus,
-    completedAt: nextStatus === 'completed' ? now : delivery.completedAt,
+    ...(nextStatus === 'completed'
+      ? { completedAt: now }
+      : delivery.completedAt !== undefined
+        ? { completedAt: delivery.completedAt }
+        : {}),
     handoverConfirmedAt: input.handoverConfirmedAt,
     deliveryOutcome,
     collectionOutcome,
     collectedTotalMinor,
-    paymentVerificationStatus: hasAwaitingVerification
-      ? 'awaiting_verification'
-      : delivery.paymentVerificationStatus,
+    ...(hasAwaitingVerification
+      ? { paymentVerificationStatus: 'awaiting_verification' as const }
+      : delivery.paymentVerificationStatus !== undefined
+        ? { paymentVerificationStatus: delivery.paymentVerificationStatus }
+        : {}),
     collectionPendingReconciliation: Boolean(delivery.orderId) && (isCompleted || collectedTotalMinor > 0),
     recipientConfirmationName: clampString(input.recipientConfirmationName, LIMITS.NAME_MAX),
     completionNotes: clampString(input.completionNotes, LIMITS.NOTES_MAX),
@@ -2058,7 +2166,8 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
         deliveryOutcome: updatedDelivery.deliveryOutcome,
         collectionOutcome: updatedDelivery.collectionOutcome,
         collectedTotalMinor: updatedDelivery.collectedTotalMinor,
-        paymentVerificationStatus: updatedDelivery.paymentVerificationStatus || 'unverified',
+        // Omit paymentVerificationStatus from rider batch.update so live Firestore rules accept handover;
+        // owner/staff UI also treats status === 'payment_pending_verification' as awaiting verification.
         collectionPendingReconciliation: updatedDelivery.collectionPendingReconciliation,
         recipientConfirmationName: updatedDelivery.recipientConfirmationName,
         completionNotes: updatedDelivery.completionNotes,
@@ -2084,7 +2193,12 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
       );
     }
 
-    if (delivery.assignedToRole === 'rider' && delivery.assignedToUid) {
+    // Only clear riderAvailability on statuses allowed by currently deployed Firestore rules
+    if (
+      nextStatus === 'completed' &&
+      delivery.assignedToRole === 'rider' &&
+      delivery.assignedToUid
+    ) {
       batch.set(
         doc(db, `businesses/${delivery.businessId}/riderAvailability`, delivery.assignedToUid),
         { activeDeliveryId: null, state: 'available', updatedAt: now },
@@ -2109,7 +2223,10 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
         ) || 'Delivery handover recorded.',
       timestamp: now,
     };
-    batch.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id),
+      sanitizeFirestoreData(history)
+    );
     await batch.commit();
 
     void emitBusinessNotificationEvent({
@@ -2258,7 +2375,10 @@ export async function createExternalDeliveryOffer(input: {
       reason: `Sent external delivery offer to ${input.rider.displayName}. Fee: ${(offer.deliveryFeeMinor / 100).toFixed(2)}.`,
       timestamp: now,
     };
-    batch.set(doc(db, `businesses/${input.delivery.businessId}/assignmentHistory`, history.id), history);
+    batch.set(
+      doc(db, `businesses/${input.delivery.businessId}/assignmentHistory`, history.id),
+      sanitizeFirestoreData(history)
+    );
     await batch.commit();
 
     void emitBusinessNotificationEvent({

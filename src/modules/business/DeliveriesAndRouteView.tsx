@@ -6,6 +6,7 @@ import {
   Camera,
   CheckCircle2,
   Compass,
+  Crosshair,
   ExternalLink,
   Loader2,
   Navigation,
@@ -35,8 +36,18 @@ import {
   broadcastAutomaticDispatch,
   cancelDelivery,
   isRiderEligible,
+  saveDeliveryGpsArrival,
   updateRiderDeliveryProgress,
 } from '../../core/cloudService';
+import {
+  createArrivalTrackerState,
+  DEFAULT_ARRIVAL_CONFIG,
+  evaluateArrivalFix,
+  isValidCoordinatePair,
+  watchRiderPosition,
+  type ArrivalTrackerState,
+} from '../../core/gps';
+import { showLocalArrivalNotification } from '../../core/notifications';
 import { formatMoney } from '../../core/money';
 import {
   buildMultiStopRouteHref,
@@ -56,11 +67,15 @@ import type {
   RiderAvailability,
   RouteStop,
 } from '../../core/types';
-import { clampString, generateId, generateSequenceNumber, LIMITS } from '../../core/validation';
+import { clampString, LIMITS } from '../../core/validation';
 import {
+  canUserStartDelivery,
   DELIVERY_STATUS_LABELS,
+  DELIVERY_WORKFLOW_STAGE_LABELS,
   evaluateExternalDispatchGate,
+  resolveDeliveryWorkflowStage,
 } from '../../core/deliveryWorkflow';
+import { MandatoryDeliveryExecutionModal } from '../deliveries/MandatoryDeliveryExecutionModal';
 import { GuidedOrderDeliveryWizard, type WizardScreen } from './GuidedOrderDeliveryWizard';
 
 interface DeliveriesAndRouteViewProps {
@@ -68,6 +83,7 @@ interface DeliveriesAndRouteViewProps {
   initialSubTab?: 'deliveries' | 'route';
   onClearInitialSubTab?: () => void;
   initialDeliveryId?: string | null;
+  openArrivalForDeliveryId?: string | null;
   onClearNotificationTarget?: () => void;
   onSelectCustomer?: (customer: Customer) => void;
 }
@@ -75,10 +91,10 @@ interface DeliveriesAndRouteViewProps {
 type StatusFilterTab = 'pending' | 'out' | 'delivered' | 'failed';
 
 const STATUS_BUCKETS: Record<StatusFilterTab, DeliveryStatus[]> = {
-  pending: ['unassigned', 'assigned', 'pending_acceptance', 'accepted', 'expired', 'reassigned'],
-  out: ['in_progress'],
+  pending: ['unassigned', 'offered', 'pending_acceptance', 'assigned', 'accepted', 'expired', 'reassigned'],
+  out: ['in_progress', 'arrived', 'handover_confirmed', 'payment_pending_verification'],
   delivered: ['completed'],
-  failed: ['cancelled'],
+  failed: ['failed', 'cancelled'],
 };
 
 /**
@@ -117,6 +133,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   initialSubTab,
   onClearInitialSubTab,
   initialDeliveryId,
+  openArrivalForDeliveryId,
   onClearNotificationTarget,
   onSelectCustomer,
 }) => {
@@ -137,10 +154,15 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     settings,
     workspaceId,
     saveDelivery,
+    persistDeliveryLocally,
     deliveryCollections,
     reconcileDeliveryToOrderAndSale,
   } = useApp();
   const [reconcilingId, setReconcilingId] = useState<string | null>(null);
+  const [startingId, setStartingId] = useState<string | null>(null);
+  const [manualArrivalDelivery, setManualArrivalDelivery] = useState<Delivery | null>(null);
+  const ownerTrackerRef = React.useRef<ArrivalTrackerState | null>(null);
+  const ownerArrivalNotifiedRef = React.useRef<Set<string>>(new Set());
 
   const deliveriesStack = navSnapshot.sectionStacks.deliveries;
   const subTab: 'deliveries' | 'route' =
@@ -180,19 +202,108 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   const [mapDisplayMode, setMapDisplayMode] = useState<'in_app' | 'external'>('in_app');
 
   useEffect(() => {
-    if (initialDeliveryId) {
-      const target = deliveries.find((d) => d.id === initialDeliveryId);
+    const targetId = openArrivalForDeliveryId || initialDeliveryId;
+    if (targetId) {
+      const target = deliveries.find((d) => d.id === targetId);
       if (target) {
-        if (target.status === 'in_progress') setStatusTab('out');
-        else if (target.status === 'completed') setStatusTab('delivered');
-        else if (target.status === 'cancelled') setStatusTab('failed');
+        if (STATUS_BUCKETS.out.includes(target.status)) setStatusTab('out');
+        else if (STATUS_BUCKETS.delivered.includes(target.status)) setStatusTab('delivered');
+        else if (STATUS_BUCKETS.failed.includes(target.status)) setStatusTab('failed');
         else setStatusTab('pending');
         setSearchQuery(target.deliveryNumber || target.customerName || '');
+        if (
+          openArrivalForDeliveryId &&
+          target.assignedToUid === user?.uid &&
+          target.status === 'in_progress'
+        ) {
+          setManualArrivalDelivery(target);
+        }
       }
       onClearNotificationTarget?.();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialDeliveryId]);
+  }, [initialDeliveryId, openArrivalForDeliveryId]);
+
+  // Foreground GPS watcher for owner/staff self-delivery (never auto-confirms arrival or completion)
+  const ownerSelfTrackedDelivery = useMemo(
+    () =>
+      user
+        ? deliveries.find(
+            (d) =>
+              !d.deletedAt &&
+              d.status === 'in_progress' &&
+              !d.gpsArrivalAt &&
+              d.assignedToUid === user.uid &&
+              isValidCoordinatePair(d.destinationSnapshot?.latitude, d.destinationSnapshot?.longitude)
+          ) || null
+        : null,
+    [deliveries, user]
+  );
+
+  useEffect(() => {
+    if (!ownerSelfTrackedDelivery || !ownerSelfTrackedDelivery.destinationSnapshot || !user) {
+      ownerTrackerRef.current = null;
+      return;
+    }
+    const dest = ownerSelfTrackedDelivery.destinationSnapshot;
+    const deliveryId = ownerSelfTrackedDelivery.id;
+    const radiusMeters = ownerSelfTrackedDelivery.arrivalRadiusMeters || DEFAULT_ARRIVAL_CONFIG.arrivalRadiusMeters;
+    ownerTrackerRef.current = createArrivalTrackerState({
+      deliveryId,
+      destination: { latitude: dest.latitude, longitude: dest.longitude },
+      alreadyArrivedAt: ownerSelfTrackedDelivery.gpsArrivalAt,
+      deliveryStatus: ownerSelfTrackedDelivery.status,
+    });
+
+    const handle = watchRiderPosition({
+      onFix: (fix) => {
+        const cur = ownerTrackerRef.current;
+        if (!cur || cur.deliveryId !== deliveryId) return;
+        const result = evaluateArrivalFix({
+          state: cur,
+          deliveryId,
+          deliveryStatus: ownerSelfTrackedDelivery.status,
+          fix,
+          config: { arrivalRadiusMeters: radiusMeters },
+        });
+        ownerTrackerRef.current = result.nextState;
+        if (result.didTriggerArrivalNow && !ownerArrivalNotifiedRef.current.has(deliveryId)) {
+          ownerArrivalNotifiedRef.current.add(deliveryId);
+          void saveDeliveryGpsArrival(ownerSelfTrackedDelivery, {
+            arrivedAt: result.nextState.arrivalTriggeredAt || Date.now(),
+            latitude: fix.latitude,
+            longitude: fix.longitude,
+            accuracyMeters: fix.accuracyMeters,
+            distanceMeters: result.nextState.arrivalDistanceMeters ?? 0,
+            radiusMeters,
+          }).then((updated) => {
+            if (isOnline && workspaceId !== 'local') {
+              void persistDeliveryLocally(updated);
+            } else {
+              void saveDelivery(updated);
+            }
+          });
+          showLocalArrivalNotification({
+            businessId: ownerSelfTrackedDelivery.businessId,
+            deliveryId,
+            deliveryNumber: ownerSelfTrackedDelivery.deliveryNumber,
+            distanceMeters: result.nextState.arrivalDistanceMeters ?? 0,
+            prefs: settings?.notificationPreferences,
+          });
+        }
+      },
+      onError: () => {
+        // Non-blocking: manual Confirm Arrival remains available on the card
+      },
+    });
+    return () => handle.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    ownerSelfTrackedDelivery?.id,
+    ownerSelfTrackedDelivery?.destinationSnapshot?.latitude,
+    ownerSelfTrackedDelivery?.destinationSnapshot?.longitude,
+    user?.uid,
+  ]);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -263,7 +374,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
       deliveries.filter(
         (d) =>
           d.destinationSnapshot !== null &&
-          !['completed', 'cancelled'].includes(d.status)
+          !['completed', 'failed', 'cancelled'].includes(d.status)
       ),
     [deliveries]
   );
@@ -443,71 +554,55 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     }
   };
 
-  const handleStatusUpdate = async (
-    d: Delivery,
-    next: 'in_progress' | 'completed' | 'cancelled',
-    note?: string
-  ) => {
-    const now = Date.now();
-    const updated: Delivery = {
-      ...d,
-      status: next,
-      startedAt: next === 'in_progress' ? d.startedAt || now : d.startedAt,
-      completedAt: next === 'completed' ? d.completedAt || now : d.completedAt,
-      completionNotes: note ? clampString(note, LIMITS.NOTES_MAX) : d.completionNotes,
-      updatedAt: now,
-    };
-
+  const handleStartDelivery = async (d: Delivery) => {
+    if (startingId) return;
+    const check = canUserStartDelivery(d, user?.uid);
+    if (!check.allowed) {
+      setStatusMessage(check.reason || 'This delivery cannot be started yet.');
+      return;
+    }
+    setStartingId(d.id);
     try {
-      await saveDelivery(updated);
-      if (user && activeBusiness && d.assignedToUid === user.uid && next !== 'cancelled') {
-        void updateRiderDeliveryProgress(d, next, {
-          uid: user.uid,
-          name: user.displayName || user.email || 'Owner',
-        }).catch(() => {});
+      const actor = {
+        uid: user?.uid || 'local',
+        name: user?.displayName || user?.email || 'Owner',
+      };
+      if (workspaceId !== 'local' && isOnline && d.status !== 'in_progress') {
+        const baseDelivery: Delivery =
+          d.status === 'assigned' && (d.riderRelation === 'owner_self' || d.assignmentMode === 'owner_self')
+            ? { ...d, status: 'accepted', acceptedAt: d.acceptedAt || Date.now() }
+            : d;
+        const synced = await updateRiderDeliveryProgress(baseDelivery, 'in_progress', actor);
+        await persistDeliveryLocally(synced);
+      } else if (d.status !== 'in_progress') {
+        const now = Date.now();
+        await saveDelivery({
+          ...d,
+          status: 'in_progress',
+          acceptedAt: d.acceptedAt || now,
+          startedAt: d.startedAt || now,
+          updatedAt: now,
+        });
       }
-      if (next === 'in_progress') {
-        if (d.destinationSnapshot) {
-          const navRes = openGoogleMapsNavigation(
-            d.destinationSnapshot.latitude,
-            d.destinationSnapshot.longitude,
-            settings?.navigationApp || 'google_maps'
-          );
-          if (!navRes.launched) {
-            setStatusMessage(`${d.deliveryNumber} marked out for delivery. ${navRes.error || 'Could not open maps app.'}`);
-            return;
-          }
-        } else {
-          setStatusMessage(`${d.deliveryNumber} marked out for delivery (no pinned coordinates available).`);
+      setStatusTab('out');
+      if (d.destinationSnapshot) {
+        const navRes = openGoogleMapsNavigation(
+          d.destinationSnapshot.latitude,
+          d.destinationSnapshot.longitude,
+          settings?.navigationApp || 'google_maps'
+        );
+        if (!navRes.launched) {
+          setStatusMessage(`${d.deliveryNumber} is now In Transit. ${navRes.error || 'Could not open maps app.'}`);
           return;
         }
       }
-      if (next === 'completed' || next === 'cancelled') {
-        setSelectedStopIds((prev) => prev.filter((id) => id !== d.id));
-        setComputedRoute(null);
-      }
-      if (next === 'completed' && d.orderId) {
-        try {
-          const res = await reconcileDeliveryToOrderAndSale(updated.id);
-          if (res.sale) {
-            setStatusMessage(
-              `${d.deliveryNumber} delivered & converted to Sale ${res.sale.saleNumber}${res.alreadyConverted ? ' (already converted)' : ''}.`
-            );
-            return;
-          }
-        } catch (recErr) {
-          setStatusMessage(
-            `${d.deliveryNumber} marked delivered, but order/sale reconciliation needs retry: ${
-              recErr instanceof Error ? recErr.message : 'Unknown error'
-            }`
-          );
-          return;
-        }
-      }
-      const label = next === 'completed' ? 'delivered' : next === 'cancelled' ? 'failed / cancelled' : 'out for delivery';
-      setStatusMessage(`${d.deliveryNumber} marked ${label}.`);
+      setStatusMessage(
+        `${d.deliveryNumber} started. Confirm arrival, handover, and payment when you reach ${d.customerName}.`
+      );
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : 'Unable to update delivery.');
+      setStatusMessage(err instanceof Error ? err.message : 'Unable to start delivery.');
+    } finally {
+      setStartingId(null);
     }
   };
 
@@ -515,20 +610,32 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     if (!failTarget) return;
     setFailing(true);
     try {
-      const reasonText = failReason.trim() ? `Failed: ${failReason.trim()}` : 'Failed delivery';
-      if (user && activeBusiness && (isOwner || permissions.canDispatchRiders)) {
-        try {
-          await cancelDelivery(failTarget, {
-            uid: user.uid,
-            name: user.displayName || user.email || 'Owner',
-          });
-        } catch {
-          // Proceed with local-first status save below
-        }
+      const now = Date.now();
+      const reasonText = failReason.trim() ? `Failed: ${failReason.trim()}` : 'Cancelled / failed delivery';
+      if (user && activeBusiness && isOnline && (isOwner || permissions.canDispatchRiders)) {
+        const cancelled = await cancelDelivery(failTarget, {
+          uid: user.uid,
+          name: user.displayName || user.email || 'Owner',
+        });
+        await persistDeliveryLocally({
+          ...cancelled,
+          completionNotes: clampString(reasonText, LIMITS.NOTES_MAX),
+        });
+      } else {
+        await saveDelivery({
+          ...failTarget,
+          status: 'cancelled',
+          completionNotes: clampString(reasonText, LIMITS.NOTES_MAX),
+          updatedAt: now,
+        });
       }
-      await handleStatusUpdate(failTarget, 'cancelled', reasonText);
+      setSelectedStopIds((prev) => prev.filter((id) => id !== failTarget.id));
+      setComputedRoute(null);
+      setStatusMessage(`${failTarget.deliveryNumber} cancelled and moved to Failed.`);
       setFailTarget(null);
       setFailReason('');
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : 'Unable to cancel delivery.');
     } finally {
       setFailing(false);
     }
@@ -651,13 +758,17 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
           ) : (
             <div className="space-y-3">
               {filteredDeliveries.map((d) => {
-                const isReassignable = ['assigned', 'pending_acceptance', 'accepted'].includes(d.status);
+                const isReassignable = ['assigned', 'pending_acceptance', 'accepted', 'offered'].includes(d.status);
                 const canAssign =
                   user &&
                   activeBusiness &&
                   (isOwner || permissions.canDispatchRiders) &&
-                  ['unassigned', 'expired', 'reassigned', 'assigned', 'pending_acceptance', 'accepted'].includes(d.status);
-                const isOpen = !['completed', 'cancelled'].includes(d.status);
+                  ['unassigned', 'expired', 'reassigned', 'assigned', 'pending_acceptance', 'accepted', 'offered'].includes(d.status);
+                const isOpen = !['completed', 'failed', 'cancelled'].includes(d.status);
+                const isAssignedToMe = Boolean(user && d.assignedToUid === user.uid);
+                const startCheck = canUserStartDelivery(d, user?.uid);
+                const stage = resolveDeliveryWorkflowStage(d);
+                const stageLabel = DELIVERY_WORKFLOW_STAGE_LABELS[stage];
                 const cust = customers.find((c) => c.id === d.customerId);
 
                 return (
@@ -674,25 +785,30 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           )}
                           <span
                             className={`px-2.5 py-0.5 rounded-full text-[0.625rem] font-bold uppercase tracking-wide ${
-                              d.status === 'completed'
+                              stage === 'completed'
                                 ? 'bg-teal-50/90 text-[#0F766E] border border-teal-200/80'
-                                : d.status === 'cancelled'
+                                : stage === 'failed' || stage === 'cancelled'
                                   ? 'bg-red-50/90 text-red-700 border border-red-200/80'
-                                  : d.status === 'in_progress'
-                                    ? 'bg-orange-50/90 text-[#FF6B00] border border-orange-200/80'
-                                    : 'bg-white/75 text-slate-700 border border-white/80'
+                                  : stage === 'arrived_confirmation_required' ||
+                                      stage === 'handover_confirmation_required' ||
+                                      stage === 'payment_recording_pending'
+                                    ? 'bg-amber-50 text-amber-900 border border-amber-300'
+                                    : stage === 'in_transit'
+                                      ? 'bg-orange-50/90 text-[#FF6B00] border border-orange-200/80'
+                                      : 'bg-white/75 text-slate-700 border border-slate-200'
                             }`}
                           >
-                            {d.status === 'cancelled' ? 'Failed' : d.status.replace('_', ' ')}
+                            {stageLabel}
                           </span>
-                          {d.collectionPendingReconciliation && (
+                          {(d.paymentVerificationStatus === 'awaiting_verification' ||
+                            d.status === 'payment_pending_verification') && (
                             <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-bold bg-amber-50 text-amber-800 border border-amber-300">
-                              Pending reconciliation
+                              Awaiting verification
                             </span>
                           )}
                           {d.reconciledSaleId && (
                             <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-semibold bg-teal-50 text-[#0F766E] border border-teal-200">
-                              Reconciled
+                              Sale recorded
                             </span>
                           )}
                         </div>
@@ -765,29 +881,30 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/60">
-                      {isOpen && d.status !== 'in_progress' && (
+                      {isOpen && d.status !== 'in_progress' && startCheck.allowed && (
                         <button
                           type="button"
-                          onClick={() => void handleStatusUpdate(d, 'in_progress')}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-navy-cta text-xs font-semibold"
+                          disabled={startingId === d.id}
+                          onClick={() => void handleStartDelivery(d)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-navy-cta text-xs font-semibold disabled:opacity-50"
                         >
                           <Navigation className="w-3.5 h-3.5" />
-                          Start Delivery
+                          {startingId === d.id ? 'Starting...' : 'Start Delivery'}
                         </button>
                       )}
 
-                      {isOpen && (
+                      {isAssignedToMe && d.status === 'in_progress' && (
                         <button
                           type="button"
-                          onClick={() => void handleStatusUpdate(d, 'completed')}
-                          className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-sm border border-white/25"
+                          onClick={() => setManualArrivalDelivery(d)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-sm border border-white/25"
                         >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Delivered
+                          <Crosshair className="w-3.5 h-3.5" />
+                          Confirm Arrival
                         </button>
                       )}
 
-                      {isOpen && (
+                      {isOpen && (isOwner || permissions.canDispatchRiders || permissions.canManageDeliveries) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -797,11 +914,11 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full border border-red-200/80 bg-red-50/75 text-red-700 text-xs font-semibold hover:bg-red-100/80"
                         >
                           <XCircle className="w-3.5 h-3.5" />
-                          Failed
+                          Cancel
                         </button>
                       )}
 
-                      {d.status === 'completed' &&
+                      {(d.status === 'payment_pending_verification' || d.status === 'completed') &&
                         (!d.deliveryOutcome || d.deliveryOutcome === 'completed') &&
                         d.orderId &&
                         !d.reconciledSaleId &&
@@ -834,6 +951,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                                 d.status === 'unassigned' || d.status === 'expired'
                                   ? 3
                                   : d.paymentVerificationStatus === 'awaiting_verification' ||
+                                      d.status === 'payment_pending_verification' ||
                                       !evaluateExternalDispatchGate(d).allowed
                                     ? 4
                                     : 5,
@@ -842,7 +960,8 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           }
                           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F]"
                         >
-                          {d.paymentVerificationStatus === 'awaiting_verification'
+                          {d.paymentVerificationStatus === 'awaiting_verification' ||
+                          d.status === 'payment_pending_verification'
                             ? 'Verify Payment'
                             : 'Workflow'}
                         </button>
@@ -1125,24 +1244,25 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {delivery && delivery.status !== 'completed' && delivery.status !== 'cancelled' && delivery.status !== 'in_progress' && (
+                          {delivery && delivery.status !== 'in_progress' && canUserStartDelivery(delivery, user?.uid).allowed && (
                             <button
                               type="button"
-                              onClick={() => void handleStatusUpdate(delivery, 'in_progress')}
-                              className="inline-flex items-center gap-1 px-3 py-1 rounded-full dp-glass-navy-cta text-[0.6875rem] font-semibold"
+                              disabled={startingId === delivery.id}
+                              onClick={() => void handleStartDelivery(delivery)}
+                              className="inline-flex items-center gap-1 px-3 py-1 rounded-full dp-glass-navy-cta text-[0.6875rem] font-semibold disabled:opacity-50"
                             >
                               <Navigation className="w-3 h-3" />
                               Start Delivery
                             </button>
                           )}
-                          {delivery && (
+                          {delivery && delivery.assignedToUid === user?.uid && delivery.status === 'in_progress' && (
                             <button
                               type="button"
-                              onClick={() => void handleStatusUpdate(delivery, 'completed')}
+                              onClick={() => setManualArrivalDelivery(delivery)}
                               className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-[0.6875rem] font-bold"
                             >
-                              <CheckCircle2 className="w-3 h-3" />
-                              Delivered
+                              <Crosshair className="w-3 h-3" />
+                              Confirm Arrival
                             </button>
                           )}
                           <button
@@ -1153,7 +1273,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                             <SkipForward className="w-3 h-3" />
                             Skip
                           </button>
-                          {delivery && (
+                          {delivery && (isOwner || permissions.canDispatchRiders || permissions.canManageDeliveries) && (
                             <button
                               type="button"
                               onClick={() => {
@@ -1163,7 +1283,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                               className="inline-flex items-center gap-1 px-3 py-1 rounded-full border border-red-200/80 bg-red-50/75 text-red-700 text-[0.6875rem] font-semibold"
                             >
                               <XCircle className="w-3 h-3" />
-                              Failed
+                              Cancel
                             </button>
                           )}
                           {cust && onSelectCustomer && (
@@ -1326,6 +1446,9 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
           riderAvailabilities={riderAvailabilities}
           onClose={() => setAssignTarget(null)}
           onDone={(msg, updatedDelivery) => {
+            if (updatedDelivery) {
+              void persistDeliveryLocally(updatedDelivery);
+            }
             setStatusMessage(msg);
             setAssignTarget(null);
             if (updatedDelivery && updatedDelivery.assignedToUid && updatedDelivery.assignedToUid !== user.uid) {
@@ -1408,116 +1531,21 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
           </div>
         </div>
       </ModalSheet>
+
+      {/* Optional pre-arrival prompt when assigned owner/staff taps Confirm Arrival manually */}
+      {manualArrivalDelivery && manualArrivalDelivery.status === 'in_progress' && !manualArrivalDelivery.gpsArrivalAt && (
+        <MandatoryDeliveryExecutionModal
+          delivery={manualArrivalDelivery}
+          step="arrival"
+          locked={false}
+          onDismissOptional={() => setManualArrivalDelivery(null)}
+          onFinished={(msg) => {
+            setManualArrivalDelivery(null);
+            setStatusMessage(msg);
+          }}
+        />
+      )}
     </>
-  );
-};
-
-const CreateDeliveryModal: React.FC<{
-  open: boolean;
-  customers: Customer[];
-  onClose: () => void;
-  onSave: (delivery: Delivery) => Promise<void>;
-}> = ({ open, customers, onClose, onSave }) => {
-  const [customerId, setCustomerId] = useState('');
-  const [instructions, setInstructions] = useState('');
-  const [saving, setSaving] = useState(false);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (saving) return;
-    const customer = customers.find((c) => c.id === customerId);
-    if (!customer) return;
-    const now = Date.now();
-    setSaving(true);
-    try {
-      await onSave({
-        id: generateId('del'),
-        businessId: 'local',
-        deliveryNumber: generateSequenceNumber('DEL'),
-        customerId: customer.id,
-        customerName: customer.name,
-        customerPhone: customer.phone,
-        orderId: null,
-        destinationSnapshot:
-          customer.hasPin && customer.latitude !== null && customer.longitude !== null
-            ? {
-                latitude: customer.latitude,
-                longitude: customer.longitude,
-                accuracyMeters: customer.accuracyMeters,
-                address: customer.physicalAddress,
-                neighbourhood: customer.neighbourhood,
-                landmark: customer.landmark,
-                locationDescription: customer.locationDescription,
-                pinLabel: customer.pinLabel,
-                source: customer.locationSource || 'manual',
-                capturedAt: now,
-              }
-            : null,
-        destinationLocked: true,
-        instructions: clampString(instructions || customer.notes, LIMITS.NOTES_MAX),
-        status: 'unassigned',
-        assignmentMode: null,
-        assignedToUid: null,
-        assignedToName: null,
-        assignedToRole: null,
-        activeDispatchId: null,
-        scheduledAt: null,
-        acceptedAt: null,
-        startedAt: null,
-        completedAt: null,
-        completionNotes: '',
-        recipientConfirmationName: '',
-        amountToCollectMinor: 0,
-        createdBy: 'local',
-        createdAt: now,
-        updatedAt: now,
-        version: 0,
-      });
-      setCustomerId('');
-      setInstructions('');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <ModalSheet
-      open={open}
-      onClose={onClose}
-      title="New Delivery"
-      subtitle="Captures an immutable GPS destination snapshot"
-      footer={
-        <button
-          type="submit"
-          form="new-delivery-form"
-          disabled={saving || !customerId}
-          className="w-full min-h-[46px] rounded-full dp-glass-orange-cta text-sm font-bold disabled:opacity-50"
-        >
-          {saving ? 'Creating...' : 'Create Delivery'}
-        </button>
-      }
-    >
-      <form id="new-delivery-form" onSubmit={handleSubmit} className="space-y-4">
-        <div>
-          <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Customer *</label>
-          <GlassSelect
-            required
-            value={customerId}
-            onChange={setCustomerId}
-            placeholder="Choose customer"
-            ariaLabel="Customer"
-            options={customers.map((c) => ({
-              value: c.id,
-              label: `${c.name} ${c.hasPin ? '(Pinned)' : '(Needs GPS pin)'}`,
-            }))}
-          />
-        </div>
-        <div>
-          <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Delivery instructions</label>
-          <textarea rows={2} value={instructions} onChange={(e) => setInstructions(e.target.value)} placeholder="Gate directions, contact person..." className="w-full p-3.5 rounded-2xl dp-glass-input text-sm" />
-        </div>
-      </form>
-    </ModalSheet>
   );
 };
 
@@ -1548,8 +1576,8 @@ const AssignDeliveryModal: React.FC<{
     setBusy(true);
     setErr(null);
     try {
-      await assignDeliveryOwnerSelf(delivery, owner);
-      onDone(`${delivery.deliveryNumber} assigned to you for personal delivery.`);
+      const updated = await assignDeliveryOwnerSelf(delivery, owner);
+      onDone(`${delivery.deliveryNumber} assigned to you for personal delivery.`, updated);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Unable to assign.');
     } finally {

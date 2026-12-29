@@ -85,7 +85,6 @@ import {
   getRiderAvailabilityId,
   normalizeStaffPermissions,
   OWNER_PERMISSIONS,
-  RIDER_PERMISSIONS,
   type AppBootState,
   type AppSettings,
   type Business,
@@ -321,6 +320,7 @@ interface AppContextValue {
   saveCsvImportRecord: (record: CsvImportRecord) => Promise<void>;
   saveSupportReport: (report: SupportReport) => Promise<void>;
   saveDelivery: (delivery: Delivery) => Promise<void>;
+  persistDeliveryLocally: (delivery: Delivery) => Promise<void>;
   saveBusinessProfile: (profile: BusinessProfile) => Promise<void>;
   saveDepotLocation: (depot: DepotLocation) => Promise<void>;
   updateSettings: (partial: Partial<AppSettings>) => Promise<void>;
@@ -3105,21 +3105,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         uid: user?.uid || 'local',
         name: user?.displayName || activeMembership?.displayName || 'Rider',
       };
+      if (input.delivery.assignedToUid && input.delivery.assignedToUid !== actor.uid && input.delivery.externalRiderUid !== actor.uid) {
+        throw new Error('Only the assigned delivery person can record handover and payment for this delivery.');
+      }
+      const isExternal =
+        input.delivery.riderRelation === 'external_rider' ||
+        input.delivery.assignmentMode === 'external_rider';
+      if (isExternal && input.collections.some((c) => c.method === 'cash' && c.amountMinor > 0)) {
+        throw new Error('External riders cannot collect business cash. Customer must pay directly to your business M-Pesa Till or Paybill.');
+      }
       const isCompleted = input.deliveryOutcome === 'completed';
       const collectedTotalMinor = input.collections.reduce(
         (sum, c) => sum + (Number.isFinite(c.amountMinor) && c.amountMinor > 0 ? Math.round(c.amountMinor) : 0),
         0
       );
+      const hasAwaitingVerification =
+        input.collectionOutcome === 'awaiting_verification' ||
+        input.collections.some(
+          (c) =>
+            c.verificationStatus === 'awaiting_verification' ||
+            (c.method === 'mpesa' && c.amountMinor > 0 && c.verificationType !== 'trusted_api')
+        );
+      const isOwnerSelf =
+        input.delivery.riderRelation === 'owner_self' ||
+        input.delivery.assignmentMode === 'owner_self';
+      const nextStatus: Delivery['status'] = !isCompleted
+        ? 'failed'
+        : hasAwaitingVerification ||
+            (!isOwnerSelf && collectedTotalMinor > 0 && input.collectionOutcome !== 'already_paid')
+          ? 'payment_pending_verification'
+          : 'completed';
       const now = Date.now();
 
       const localDelivery: Delivery = {
         ...input.delivery,
-        status: isCompleted ? 'completed' : 'cancelled',
-        completedAt: isCompleted ? now : input.delivery.completedAt,
+        status: nextStatus,
+        ...(nextStatus === 'completed' ? { completedAt: now } : {}),
         handoverConfirmedAt: input.handoverConfirmedAt,
         deliveryOutcome: input.deliveryOutcome,
         collectionOutcome: input.collectionOutcome,
         collectedTotalMinor,
+        paymentVerificationStatus: hasAwaitingVerification
+          ? 'awaiting_verification'
+          : input.delivery.paymentVerificationStatus,
         collectionPendingReconciliation: Boolean(input.delivery.orderId) && (isCompleted || collectedTotalMinor > 0),
         recipientConfirmationName: input.recipientConfirmationName.trim(),
         completionNotes: input.completionNotes.trim(),
@@ -3148,6 +3176,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         actor,
       });
 
+      // Keep local IndexedDB & React state strictly aligned with the committed server status
+      if (result.synced && result.updatedDelivery) {
+        await localDb.putDelivery(result.updatedDelivery);
+        setDeliveries((prev) =>
+          [result.updatedDelivery, ...prev.filter((d) => d.id !== result.updatedDelivery.id)].sort((a, b) => b.createdAt - a.createdAt)
+        );
+      }
+
       if (navigator.onLine && user?.uid && activeBusiness?.id) {
         void emitBusinessNotificationEvent({
           businessId: activeBusiness.id,
@@ -3160,7 +3196,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           entityRef: localDelivery.deliveryNumber,
           targetScreen: 'delivery_detail',
           title: isCompleted
-            ? `Delivery Completed (${localDelivery.deliveryNumber})`
+            ? `Delivery Handed Over (${localDelivery.deliveryNumber})`
             : `Delivery Issue (${localDelivery.deliveryNumber})`,
           body: isCompleted
             ? `Handover confirmed. Open DeliverPin to review and record sale.`
@@ -3176,7 +3212,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return result;
     },
-    [workspaceId, user?.uid, user?.displayName, activeMembership?.displayName]
+    [workspaceId, user?.uid, user?.displayName, activeMembership?.displayName, activeBusiness?.id]
   );
 
   const reconcileDeliveryToOrderAndSale = useCallback(
@@ -3458,6 +3494,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [workspaceId, user?.uid]
   );
 
+  const persistDeliveryLocally = useCallback(async (delivery: Delivery) => {
+    await localDb.putDelivery(delivery);
+    setDeliveries((prev) =>
+      [delivery, ...prev.filter((d) => d.id !== delivery.id)].sort((a, b) => b.createdAt - a.createdAt)
+    );
+  }, []);
+
   const saveBusinessProfile = useCallback(
     async (profile: BusinessProfile) => {
       const bizId = workspaceId;
@@ -3667,6 +3710,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveCsvImportRecord,
         saveSupportReport,
         saveDelivery,
+        persistDeliveryLocally,
         saveBusinessProfile,
         saveDepotLocation,
         updateSettings,

@@ -32,7 +32,9 @@ import {
   resolveNotificationRoute,
   savePendingNotificationPayload,
 } from './core/notifications';
+import { findMandatoryActiveDeliveryForUser } from './core/deliveryWorkflow';
 import { markStartup } from './core/startupMetrics';
+import { MandatoryDeliveryExecutionModal } from './modules/deliveries/MandatoryDeliveryExecutionModal';
 import { BusinessOnboardingView } from './modules/onboarding/BusinessOnboardingView';
 import { InvitationAcceptView } from './modules/onboarding/InvitationAcceptView';
 import { RiderOnboardingView } from './modules/onboarding/RiderOnboardingView';
@@ -164,6 +166,7 @@ const AppShell: React.FC = () => {
     setActiveTab,
     navSnapshot,
     customers,
+    deliveries,
     activeBusiness,
     memberships,
     selectBusiness,
@@ -209,13 +212,20 @@ const AppShell: React.FC = () => {
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [notifDeliveryTargetId, setNotifDeliveryTargetId] = useState<string | null>(null);
   const [notifArrivalTargetId, setNotifArrivalTargetId] = useState<string | null>(null);
+  const [deliveryToast, setDeliveryToast] = useState<{ text: string; tone: 'info' | 'warning' } | null>(null);
+  const mandatoryDeliveryLock = useMemo(
+    () => findMandatoryActiveDeliveryForUser(deliveries, user?.uid),
+    [deliveries, user?.uid]
+  );
   const posRecoveryActiveRef = useRef<boolean>(Boolean(posRecoveryState?.active));
+  const mandatoryDeliveryActiveRef = useRef<boolean>(Boolean(mandatoryDeliveryLock));
   const posLockActiveRef = useRef<boolean>(posLockActive);
   const bootStateRef = useRef(bootState);
   const membershipsRef = useRef(memberships);
   const activeBusinessIdRef = useRef<string | null>(activeBusiness?.id ?? null);
   const selectBusinessRef = useRef(selectBusiness);
   posRecoveryActiveRef.current = Boolean(posRecoveryState?.active);
+  mandatoryDeliveryActiveRef.current = Boolean(mandatoryDeliveryLock);
   posLockActiveRef.current = posLockActive;
   bootStateRef.current = bootState;
   membershipsRef.current = memberships;
@@ -289,6 +299,7 @@ const AppShell: React.FC = () => {
     appNavigationManager.setBlockedGuard(
       () =>
         posRecoveryActiveRef.current ||
+        mandatoryDeliveryActiveRef.current ||
         (posLockActiveRef.current && appNavigationManager.getActiveSection() !== 'sales')
     );
 
@@ -371,6 +382,10 @@ const AppShell: React.FC = () => {
     w.__deliverPinHandleBack = () => {
       // Mandatory Google recovery can NEVER be bypassed via Android Back button
       if (posRecoveryActiveRef.current) {
+        return 'handled';
+      }
+      // Mandatory delivery confirmation can NEVER be bypassed via Android Back button
+      if (mandatoryDeliveryActiveRef.current) {
         return 'handled';
       }
       const res = appNavigationManager.resolveBack();
@@ -606,6 +621,7 @@ const AppShell: React.FC = () => {
             initialSubTab={deliveriesInitialSubTab}
             onClearInitialSubTab={() => setDeliveriesInitialSubTab(undefined)}
             initialDeliveryId={notifDeliveryTargetId}
+            openArrivalForDeliveryId={notifArrivalTargetId}
             onClearNotificationTarget={() => {
               setNotifDeliveryTargetId(null);
               setNotifArrivalTargetId(null);
@@ -963,6 +979,44 @@ const AppShell: React.FC = () => {
           </div>
         )}
       </ModalSheet>
+
+      {/* Persisted non-dismissible Delivery Completion Gate (Arrival -> Handover -> Payment) */}
+      {bootState === 'authenticated' && !posRecoveryState?.active && mandatoryDeliveryLock && (
+        <MandatoryDeliveryExecutionModal
+          delivery={mandatoryDeliveryLock.delivery}
+          step={mandatoryDeliveryLock.requiredStep}
+          locked
+          onFinished={(text, tone) => {
+            setDeliveryToast({ text, tone });
+            window.setTimeout(() => {
+              setDeliveryToast((prev) => (prev?.text === text ? null : prev));
+            }, 6500);
+          }}
+        />
+      )}
+
+      {/* Brief non-blocking confirmation toast after completing mandatory delivery flow */}
+      {deliveryToast && typeof document !== 'undefined' && createPortal(
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-[85] max-w-md w-[calc(100%-2rem)] px-4 py-3 rounded-2xl shadow-lg border text-xs font-semibold flex items-center justify-between gap-3 ${
+            deliveryToast.tone === 'warning'
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
+              : 'bg-teal-50 border-teal-300 text-[#0F766E]'
+          }`}
+        >
+          <span>{deliveryToast.text}</span>
+          <button
+            type="button"
+            onClick={() => setDeliveryToast(null)}
+            className="underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>,
+        document.body
+      )}
     </div>
   );
 };

@@ -64,7 +64,7 @@ export const WORKFLOW_STEP_ORDER: ReadonlyArray<{
  * Valid explicit state transitions. Any jump not listed here is rejected
  * (e.g. starting an unaccepted/offered delivery, completing twice, reopening cancelled).
  */
-const ALLOWED_DELIVERY_TRANSITIONS: Record<DeliveryStatus, ReadonlySet<DeliveryStatus>> = {
+export const ALLOWED_DELIVERY_TRANSITIONS: Record<DeliveryStatus, ReadonlySet<DeliveryStatus>> = {
   unassigned: new Set([
     'unassigned',
     'offered',
@@ -92,7 +92,7 @@ const ALLOWED_DELIVERY_TRANSITIONS: Record<DeliveryStatus, ReadonlySet<DeliveryS
   assigned: new Set([
     'assigned',
     'accepted',
-    'in_progress', // Allowed only when explicitly accepted or owner_self (guarded separately)
+    'in_progress', // Guarded in assertValidDeliveryTransition: owner_self only; riders MUST accept first
     'unassigned',
     'reassigned',
     'offered',
@@ -111,17 +111,12 @@ const ALLOWED_DELIVERY_TRANSITIONS: Record<DeliveryStatus, ReadonlySet<DeliveryS
   in_progress: new Set([
     'in_progress',
     'arrived',
-    'handover_confirmed',
-    'payment_pending_verification',
-    'completed',
     'failed',
     'cancelled',
   ]),
   arrived: new Set([
     'arrived',
     'handover_confirmed',
-    'payment_pending_verification',
-    'completed',
     'failed',
     'cancelled',
   ]),
@@ -205,6 +200,234 @@ export function getDeliveryProgressIndex(status: DeliveryStatus): number {
   if (status === 'failed' || status === 'cancelled') return -1;
   const idx = WORKFLOW_STEP_ORDER.findIndex((s) => s.statuses.includes(status));
   return idx >= 0 ? idx : 0;
+}
+
+export type DeliveryWorkflowStage =
+  | 'awaiting_assignment'
+  | 'awaiting_acceptance'
+  | 'assigned'
+  | 'in_transit'
+  | 'arrived_confirmation_required'
+  | 'handover_confirmation_required'
+  | 'payment_recording_pending'
+  | 'reconciliation_pending'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export const DELIVERY_WORKFLOW_STAGE_LABELS: Record<DeliveryWorkflowStage, string> = {
+  awaiting_assignment: 'Awaiting Assignment',
+  awaiting_acceptance: 'Awaiting Acceptance',
+  assigned: 'Assigned',
+  in_transit: 'In Transit',
+  arrived_confirmation_required: 'Confirm Arrival',
+  handover_confirmation_required: 'Confirm Handover',
+  payment_recording_pending: 'Record Payment',
+  reconciliation_pending: 'Awaiting Reconciliation',
+  completed: 'Completed',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+};
+
+/**
+ * Derives the explicit user-facing workflow stage strictly from persisted delivery fields
+ * so restarts, refreshes, and notification opens restore the exact same step.
+ */
+export function resolveDeliveryWorkflowStage(
+  delivery: Pick<
+    Delivery,
+    | 'status'
+    | 'gpsArrivalAt'
+    | 'handoverConfirmedAt'
+    | 'deliveryOutcome'
+    | 'collectionPendingReconciliation'
+    | 'reconciledSaleId'
+  >
+): DeliveryWorkflowStage {
+  switch (delivery.status) {
+    case 'unassigned':
+    case 'expired':
+    case 'reassigned':
+      return 'awaiting_assignment';
+    case 'offered':
+    case 'pending_acceptance':
+      return 'awaiting_acceptance';
+    case 'assigned':
+    case 'accepted':
+      return 'assigned';
+    case 'in_progress':
+      return delivery.gpsArrivalAt ? 'arrived_confirmation_required' : 'in_transit';
+    case 'arrived':
+      return 'handover_confirmation_required';
+    case 'handover_confirmed':
+      if (delivery.deliveryOutcome && delivery.deliveryOutcome !== 'completed') {
+        return 'failed';
+      }
+      return 'payment_recording_pending';
+    case 'payment_pending_verification':
+      return 'reconciliation_pending';
+    case 'completed':
+      if (
+        delivery.collectionPendingReconciliation &&
+        !delivery.reconciledSaleId &&
+        (!delivery.deliveryOutcome || delivery.deliveryOutcome === 'completed')
+      ) {
+        return 'reconciliation_pending';
+      }
+      return 'completed';
+    case 'failed':
+      return 'failed';
+    case 'cancelled':
+      return 'cancelled';
+  }
+}
+
+export type MandatoryDeliveryStep = 'arrival' | 'handover' | 'payment';
+
+/**
+ * Finds the highest-priority delivery assigned to `userUid` that requires a
+ * non-dismissible confirmation screen before returning to ordinary app screens.
+ */
+export function findMandatoryActiveDeliveryForUser(
+  deliveries: ReadonlyArray<Delivery>,
+  userUid: string | null | undefined
+): { delivery: Delivery; requiredStep: MandatoryDeliveryStep } | null {
+  if (!userUid) return null;
+  const candidates = deliveries.filter(
+    (d) =>
+      !d.deletedAt &&
+      d.assignedToUid === userUid &&
+      (d.status === 'in_progress' || d.status === 'arrived' || d.status === 'handover_confirmed')
+  );
+  // Prioritize furthest-along pending mandatory step so a user never jumps back.
+  const paymentPending = candidates.find(
+    (d) =>
+      d.status === 'handover_confirmed' &&
+      (!d.deliveryOutcome || d.deliveryOutcome === 'completed')
+  );
+  if (paymentPending) return { delivery: paymentPending, requiredStep: 'payment' };
+
+  const handoverPending = candidates.find((d) => d.status === 'arrived');
+  if (handoverPending) return { delivery: handoverPending, requiredStep: 'handover' };
+
+  const arrivalPending = candidates.find(
+    (d) => d.status === 'in_progress' && Boolean(d.gpsArrivalAt)
+  );
+  if (arrivalPending) return { delivery: arrivalPending, requiredStep: 'arrival' };
+
+  return null;
+}
+
+/**
+ * Strict Start Delivery authorization check shared across UI and cloudService.
+ */
+export function canUserStartDelivery(
+  delivery: Pick<
+    Delivery,
+    | 'status'
+    | 'deliveryNumber'
+    | 'assignedToUid'
+    | 'acceptedAt'
+    | 'riderRelation'
+    | 'assignmentMode'
+    | 'requiresAdvancePayment'
+    | 'advancePaymentVerified'
+  >,
+  userUid: string | null | undefined
+): { allowed: boolean; reason: string | null } {
+  if (!userUid) {
+    return { allowed: false, reason: 'Sign in to start a delivery.' };
+  }
+  if (!delivery.assignedToUid) {
+    return { allowed: false, reason: 'Assign a delivery person before starting.' };
+  }
+  if (delivery.assignedToUid !== userUid) {
+    return { allowed: false, reason: 'Only the assigned delivery person can start this delivery.' };
+  }
+  if (delivery.status === 'completed' || delivery.status === 'cancelled' || delivery.status === 'failed') {
+    return { allowed: false, reason: `This delivery is already ${DELIVERY_STATUS_LABELS[delivery.status].toLowerCase()}.` };
+  }
+  const isOwnerSelf =
+    delivery.riderRelation === 'owner_self' || delivery.assignmentMode === 'owner_self';
+  if (
+    delivery.status !== 'accepted' &&
+    delivery.status !== 'in_progress' &&
+    !(isOwnerSelf && delivery.status === 'assigned')
+  ) {
+    return { allowed: false, reason: 'The assigned rider must accept this delivery before starting.' };
+  }
+  const gate = evaluateExternalDispatchGate(delivery);
+  if (!gate.allowed) {
+    return gate;
+  }
+  return { allowed: true, reason: null };
+}
+
+export function canUserConfirmDeliveryFlow(
+  delivery: Pick<Delivery, 'assignedToUid' | 'status'>,
+  userUid: string | null | undefined
+): boolean {
+  if (!userUid || !delivery.assignedToUid) return false;
+  if (delivery.assignedToUid !== userUid) return false;
+  return delivery.status === 'in_progress' || delivery.status === 'arrived' || delivery.status === 'handover_confirmed';
+}
+
+export interface DeliveryFlowDraft {
+  deliveryId: string;
+  businessId: string;
+  deliveryOutcome: 'completed' | 'customer_refused_payment' | 'customer_unavailable' | 'delivery_unsuccessful';
+  collectionOutcome:
+    | 'full'
+    | 'partial'
+    | 'none'
+    | 'already_paid'
+    | 'paid_direct_to_business'
+    | 'awaiting_verification'
+    | 'refused';
+  recipientName: string;
+  completionNotes: string;
+  paymentRows: Array<{
+    id: string;
+    method: Exclude<PaymentMethod, 'credit'>;
+    amountText: string;
+    reference: string;
+  }>;
+  updatedAt: number;
+}
+
+function deliveryFlowDraftKey(businessId: string, deliveryId: string): string {
+  return `deliverpin_dlv_draft_${businessId}_${deliveryId}`;
+}
+
+export function saveDeliveryFlowDraft(draft: DeliveryFlowDraft): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(deliveryFlowDraftKey(draft.businessId, draft.deliveryId), JSON.stringify(draft));
+  } catch {
+    // Ignore storage quota/private-mode errors safely
+  }
+}
+
+export function loadDeliveryFlowDraft(businessId: string, deliveryId: string): DeliveryFlowDraft | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(deliveryFlowDraftKey(businessId, deliveryId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DeliveryFlowDraft;
+    if (!parsed || parsed.deliveryId !== deliveryId || parsed.businessId !== businessId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearDeliveryFlowDraft(businessId: string, deliveryId: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.removeItem(deliveryFlowDraftKey(businessId, deliveryId));
+  } catch {
+    // Ignore
+  }
 }
 
 /**

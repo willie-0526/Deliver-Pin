@@ -72,7 +72,6 @@ export const CsvImportExportModal: React.FC<CsvImportExportModalProps> = ({
   } | null>(null);
 
   const errorIssues = useMemo(() => issues.filter((i) => i.severity === 'error'), [issues]);
-  const warningIssues = useMemo(() => issues.filter((i) => i.severity === 'warning'), [issues]);
 
   const resetPreview = () => {
     setFileName('');

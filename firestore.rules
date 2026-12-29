@@ -102,7 +102,9 @@ service cloud.firestore {
         || (
           existing().activeDeliveryId is string
           && incoming().activeDeliveryId == null
-          && getAfter(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(existing().activeDeliveryId)).data.status in ['completed', 'cancelled']
+          && getAfter(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(existing().activeDeliveryId)).data.status in [
+            'completed', 'cancelled', 'failed', 'payment_pending_verification', 'unassigned'
+          ]
         );
     }
 
@@ -713,7 +715,8 @@ service cloud.firestore {
                 'recipientConfirmationName', 'arrivalRadiusMeters', 'gpsArrivalAt',
                 'gpsArrivalLat', 'gpsArrivalLng', 'gpsArrivalAccuracyMeters',
                 'gpsArrivalDistanceMeters', 'handoverConfirmedAt', 'deliveryOutcome',
-                'collectionOutcome', 'collectedTotalMinor', 'collectionPendingReconciliation',
+                'collectionOutcome', 'collectedTotalMinor', 'paymentVerificationStatus',
+                'collectionPendingReconciliation',
                 'updatedAt', 'version', 'serverSyncedAt'
               ])
               && (
@@ -728,6 +731,12 @@ service cloud.firestore {
                     || existing().get('riderRelation', 'internal_member') != 'external_rider'
                     || existing().get('advancePaymentVerified', false) == true
                   ))
+                || (existing().assignedToUid == request.auth.uid
+                  && existing().status in ['assigned', 'accepted', 'offered', 'pending_acceptance']
+                  && incoming().status == 'unassigned'
+                  && incoming().assignedToUid == null
+                  && incoming().assignedToName == null
+                  && incoming().assignedToRole == null)
                 || (existing().status == 'pending_acceptance'
                   && incoming().assignedToUid == request.auth.uid
                   && incoming().assignedToRole == 'rider'

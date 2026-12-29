@@ -33,7 +33,6 @@ import {
   formatMpesaInstructions,
   getDeliveryProgressIndex,
   getDeterministicDeliveryFeeExpenseId,
-  getDeterministicDeliveryIdForOrder,
   getDeterministicExternalOfferId,
   getDeterministicPaymentRecordId,
   getPaymentPolicyForRelation,

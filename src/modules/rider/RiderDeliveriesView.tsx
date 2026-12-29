@@ -1,27 +1,29 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Banknote,
   CheckCircle2,
   Clock,
   Crosshair,
   MapPin,
   MessageCircle,
   Phone,
-  Plus,
   Radio,
-  Trash2,
   Truck,
 } from 'lucide-react';
 import { MapView, type MapMarkerItem } from '../../components/MapView';
-import { ModalSheet } from '../../components/ModalSheet';
 import { useApp } from '../../core/AppContext';
 import {
   acceptDispatchAtomic,
+  declineAssignedDelivery,
   declineDispatchAtomic,
   saveDeliveryGpsArrival,
   updateRiderDeliveryProgress,
 } from '../../core/cloudService';
+import {
+  canUserStartDelivery,
+  DELIVERY_WORKFLOW_STAGE_LABELS,
+  resolveDeliveryWorkflowStage,
+} from '../../core/deliveryWorkflow';
 import {
   calculateHaversineMeters,
   createArrivalTrackerState,
@@ -32,8 +34,7 @@ import {
   type ArrivalTrackerState,
   type GpsArrivalState,
 } from '../../core/gps';
-import { formatMoney, parseMoneyToMinor } from '../../core/money';
-import { generateDeliveryCollectionId } from '../../core/orderConversion';
+import { formatMoney } from '../../core/money';
 import { showLocalArrivalNotification } from '../../core/notifications';
 import {
   buildTelHref,
@@ -42,22 +43,10 @@ import {
 } from '../../core/phone';
 import type {
   Delivery,
-  DeliveryCollectionOutcome,
-  DeliveryCollectionRecord,
   DeliveryDispatch,
-  DeliveryOutcome,
-  PaymentMethod,
   RiderAvailabilityState,
 } from '../../core/types';
-
-type CollectionMethod = Exclude<PaymentMethod, 'credit'>;
-
-interface PaymentDraftRow {
-  id: string;
-  method: CollectionMethod;
-  amountText: string;
-  reference: string;
-}
+import { MandatoryDeliveryExecutionModal } from '../deliveries/MandatoryDeliveryExecutionModal';
 
 const ARRIVAL_BADGE_META: Record<GpsArrivalState, { label: string; className: string }> = {
   en_route: {
@@ -126,8 +115,8 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
     settings,
     isOnline,
     setMyRiderAvailability,
-    submitRiderDeliveryHandover,
     saveDelivery,
+    persistDeliveryLocally,
   } = useApp();
 
   const [tick, setTick] = useState(Date.now());
@@ -135,6 +124,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
   const [actingId, setActingId] = useState<string | null>(null);
   const [startingDeliveryId, setStartingDeliveryId] = useState<string | null>(null);
   const [focusedDeliveryId, setFocusedDeliveryId] = useState<string | null>(initialDeliveryId || null);
+  const [manualArrivalDelivery, setManualArrivalDelivery] = useState<Delivery | null>(null);
 
   useEffect(() => {
     const targetId = openArrivalForDeliveryId || initialDeliveryId;
@@ -142,8 +132,8 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
     const match = deliveries.find((d) => d.id === targetId && d.assignedToUid === user?.uid);
     if (!match) return;
     setFocusedDeliveryId(match.id);
-    if (openArrivalForDeliveryId && match.status === 'in_progress') {
-      openHandoverModal(match, Boolean(match.gpsArrivalAt));
+    if (openArrivalForDeliveryId && match.status === 'in_progress' && !match.gpsArrivalAt) {
+      setManualArrivalDelivery(match);
     }
     onClearNotificationTarget?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -154,17 +144,6 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
   const [gpsErrorMessage, setGpsErrorMessage] = useState<string | null>(null);
   const trackerRef = useRef<ArrivalTrackerState | null>(null);
   const arrivalPromptedIdsRef = useRef<Set<string>>(new Set());
-
-  // Handover & Payment Capture Modal State
-  const [handoverDelivery, setHandoverDelivery] = useState<Delivery | null>(null);
-  const [handoverStep, setHandoverStep] = useState<'confirm' | 'payment'>('confirm');
-  const [handoverConfirmedAt, setHandoverConfirmedAt] = useState<number | null>(null);
-  const [deliveryOutcome, setDeliveryOutcome] = useState<DeliveryOutcome>('completed');
-  const [collectionOutcome, setCollectionOutcome] = useState<DeliveryCollectionOutcome>('full');
-  const [paymentRows, setPaymentRows] = useState<PaymentDraftRow[]>([]);
-  const [recipientName, setRecipientName] = useState('');
-  const [completionNotes, setCompletionNotes] = useState('');
-  const [handoverError, setHandoverError] = useState<string | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setTick(Date.now()), 1000);
@@ -183,12 +162,12 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
       !d.declinedUids.includes(user.uid)
   );
 
-  // Active in-progress deliveries assigned to this rider
+  // Active in-progress / arrived / handover_confirmed deliveries assigned to this rider
   const activeInProgressDeliveries = useMemo(
     () =>
       deliveries.filter(
         (d) =>
-          d.status === 'in_progress' &&
+          (d.status === 'in_progress' || d.status === 'arrived' || d.status === 'handover_confirmed') &&
           user &&
           d.assignedToUid === user.uid &&
           isValidCoordinatePair(d.destinationSnapshot?.latitude, d.destinationSnapshot?.longitude)
@@ -203,34 +182,6 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
     }
     return activeInProgressDeliveries[0] || null;
   }, [activeInProgressDeliveries, focusedDeliveryId]);
-
-  const openHandoverModal = (d: Delivery, triggeredByGps = false) => {
-    const dueMinor = Math.max(0, d.amountToCollectMinor || 0);
-    setHandoverDelivery(d);
-    setHandoverStep('confirm');
-    setHandoverConfirmedAt(null);
-    setDeliveryOutcome('completed');
-    setHandoverError(null);
-    setRecipientName(d.customerName || '');
-    setCompletionNotes(
-      triggeredByGps ? 'Arrival detected near pinned destination.' : ''
-    );
-
-    if (dueMinor <= 0) {
-      setCollectionOutcome('already_paid');
-      setPaymentRows([]);
-    } else {
-      setCollectionOutcome('full');
-      setPaymentRows([
-        {
-          id: generateDeliveryCollectionId(d.id),
-          method: 'cash',
-          amountText: (dueMinor / 100).toFixed(2),
-          reference: '',
-        },
-      ]);
-    }
-  };
 
   // Continuous foreground GPS watcher tied strictly to the active in_progress delivery.
   // Automatically cleaned up on delivery switch, completion, cancellation, or unmount.
@@ -274,7 +225,8 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
 
         if (result.didTriggerArrivalNow && !arrivalPromptedIdsRef.current.has(deliveryId)) {
           arrivalPromptedIdsRef.current.add(deliveryId);
-          // Save arrival metadata idempotently — NEVER auto-complete the delivery!
+          // Save arrival metadata idempotently — NEVER auto-confirm arrival or complete delivery!
+          // App.tsx automatically surfaces the locked Arrival Confirmation modal once gpsArrivalAt persists.
           void saveDeliveryGpsArrival(trackedDelivery, {
             arrivedAt: result.nextState.arrivalTriggeredAt || Date.now(),
             latitude: fix.latitude,
@@ -283,7 +235,9 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
             distanceMeters: result.nextState.arrivalDistanceMeters ?? 0,
             radiusMeters,
           }).then((updated) => {
-            if (!isOnline) {
+            if (isOnline) {
+              void persistDeliveryLocally(updated);
+            } else {
               void saveDelivery(updated);
             }
           });
@@ -298,7 +252,6 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
             text: `Arrival detected near ${trackedDelivery.customerName} (${formatDistanceLabel(result.nextState.arrivalDistanceMeters)}). Confirm arrival and handover before recording payment.`,
             tone: 'info',
           });
-          openHandoverModal(trackedDelivery, true);
         }
       },
       onError: (err) => {
@@ -410,14 +363,21 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
       return;
     }
 
+    const startCheck = canUserStartDelivery(d, user.uid);
+    if (!startCheck.allowed) {
+      setFeedback({ text: startCheck.reason || 'This delivery cannot be started yet.', tone: 'warning' });
+      return;
+    }
+
     setStartingDeliveryId(d.id);
     setActingId(d.id);
     setFeedback(null);
     try {
-      await updateRiderDeliveryProgress(d, 'in_progress', {
+      const updated = await updateRiderDeliveryProgress(d, 'in_progress', {
         uid: user.uid,
         name: user.displayName || user.email || 'Rider',
       });
+      await persistDeliveryLocally(updated);
       setFocusedDeliveryId(d.id);
 
       if (!hasValidCoords) {
@@ -435,7 +395,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
       );
       if (navResult.launched) {
         setFeedback({
-          text: `${d.deliveryNumber} started. Return to DeliverPin near the destination to confirm handover and record payment.`,
+          text: `${d.deliveryNumber} started. Return to DeliverPin near the destination to confirm arrival, handover, and payment.`,
           tone: 'info',
         });
       } else {
@@ -448,175 +408,6 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
       setFeedback({ text: err instanceof Error ? err.message : 'Unable to start delivery.', tone: 'warning' });
     } finally {
       setStartingDeliveryId(null);
-      setActingId(null);
-    }
-  };
-
-  const addPaymentRow = () => {
-    if (!handoverDelivery) return;
-    setPaymentRows((prev) => [
-      ...prev,
-      {
-        id: generateDeliveryCollectionId(handoverDelivery.id),
-        method: prev.some((r) => r.method === 'cash') ? 'mpesa' : 'cash',
-        amountText: '',
-        reference: '',
-      },
-    ]);
-  };
-
-  const updatePaymentRow = (id: string, patch: Partial<PaymentDraftRow>) => {
-    setPaymentRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
-  };
-
-  const removePaymentRow = (id: string) => {
-    setPaymentRows((prev) => prev.filter((r) => r.id !== id));
-  };
-
-  const handleCollectionOutcomeChange = (next: DeliveryCollectionOutcome) => {
-    setCollectionOutcome(next);
-    if (!handoverDelivery) return;
-    const dueMinor = Math.max(0, handoverDelivery.amountToCollectMinor || 0);
-    if (
-      next === 'none' ||
-      next === 'refused' ||
-      next === 'already_paid' ||
-      next === 'paid_direct_to_business' ||
-      next === 'awaiting_verification'
-    ) {
-      setPaymentRows([]);
-    } else if (next === 'full') {
-      setPaymentRows([
-        {
-          id: paymentRows[0]?.id || generateDeliveryCollectionId(handoverDelivery.id),
-          method: paymentRows[0]?.method || 'cash',
-          amountText: (dueMinor / 100).toFixed(2),
-          reference: paymentRows[0]?.reference || '',
-        },
-      ]);
-    } else if (next === 'partial' && paymentRows.length === 0) {
-      setPaymentRows([
-        {
-          id: generateDeliveryCollectionId(handoverDelivery.id),
-          method: 'cash',
-          amountText: '',
-          reference: '',
-        },
-      ]);
-    }
-  };
-
-  const handleHandoverConfirmNext = () => {
-    if (!handoverDelivery) return;
-    setHandoverError(null);
-    if (deliveryOutcome === 'completed' && !recipientName.trim()) {
-      setHandoverError('Enter the recipient name to confirm handover.');
-      return;
-    }
-    setHandoverConfirmedAt(Date.now());
-    if (deliveryOutcome !== 'completed') {
-      setCollectionOutcome(deliveryOutcome === 'customer_refused_payment' ? 'refused' : 'none');
-      setPaymentRows([]);
-    }
-    setHandoverStep('payment');
-  };
-
-  const parsedPaymentMinorTotal = useMemo(() => {
-    return paymentRows.reduce((sum, r) => {
-      const m = parseMoneyToMinor(r.amountText);
-      return sum + (m && m > 0 ? m : 0);
-    }, 0);
-  }, [paymentRows]);
-
-  const handleFinalHandoverSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!handoverDelivery || !user || !activeBusiness || actingId) return;
-    setHandoverError(null);
-
-    if (handoverDelivery.assignedToUid !== user.uid) {
-      setHandoverError('You can only record handover for deliveries assigned to you.');
-      return;
-    }
-
-    const dueMinor = Math.max(0, handoverDelivery.amountToCollectMinor || 0);
-    const now = Date.now();
-    const collections: DeliveryCollectionRecord[] = [];
-
-    if (deliveryOutcome === 'completed' && (collectionOutcome === 'full' || collectionOutcome === 'partial')) {
-      if (paymentRows.length === 0) {
-        setHandoverError('Add at least one payment method received, or select No payment collected.');
-        return;
-      }
-      for (const row of paymentRows) {
-        const amt = parseMoneyToMinor(row.amountText);
-        if (amt === null || amt <= 0) {
-          setHandoverError('Every payment line must have an amount greater than 0.');
-          return;
-        }
-        if (row.method === 'mpesa' && !row.reference.trim()) {
-          setHandoverError('Enter the M-Pesa confirmation code for every M-Pesa payment.');
-          return;
-        }
-        collections.push({
-          id: row.id,
-          businessId: activeBusiness.id,
-          deliveryId: handoverDelivery.id,
-          orderId: handoverDelivery.orderId,
-          customerId: handoverDelivery.customerId,
-          method: row.method,
-          amountMinor: amt,
-          reference: row.reference.trim().toUpperCase() || undefined,
-          notes: completionNotes.trim() || undefined,
-          outcome: collectionOutcome,
-          deliveryOutcome,
-          recordedBy: user.uid,
-          recordedByName: user.displayName || user.email || 'Rider',
-          recordedAt: now,
-          verificationType: 'manual',
-          verificationStatus: 'awaiting_verification',
-          paidDirectlyToBusiness: row.method === 'mpesa' || row.method === 'bank_transfer',
-        });
-      }
-      const totalCollected = collections.reduce((sum, c) => sum + c.amountMinor, 0);
-      if (dueMinor > 0 && totalCollected > dueMinor) {
-        setHandoverError(
-          `Collected total (${formatMoney(totalCollected)}) exceeds balance due (${formatMoney(dueMinor)}). Record only the actual payment applied.`
-        );
-        return;
-      }
-    }
-
-    setActingId(handoverDelivery.id);
-    try {
-      const res = await submitRiderDeliveryHandover({
-        delivery: handoverDelivery,
-        deliveryOutcome,
-        collectionOutcome:
-          deliveryOutcome === 'completed'
-            ? collectionOutcome
-            : deliveryOutcome === 'customer_refused_payment'
-              ? 'refused'
-              : 'none',
-        collections,
-        recipientConfirmationName: recipientName.trim(),
-        completionNotes: completionNotes.trim(),
-        handoverConfirmedAt: handoverConfirmedAt || now,
-      });
-
-      const msg = res.synced
-        ? deliveryOutcome === 'completed'
-          ? `${handoverDelivery.deliveryNumber} completed${collections.length > 0 ? ` · ${formatMoney(parsedPaymentMinorTotal)} submitted for business reconciliation` : ''}.`
-          : `${handoverDelivery.deliveryNumber} recorded as ${deliveryOutcome.replace(/_/g, ' ')}.`
-        : `${handoverDelivery.deliveryNumber} saved on this device and queued to sync when online.`;
-
-      setFeedback({ text: msg, tone: res.synced ? 'info' : 'warning' });
-      setHandoverDelivery(null);
-      setRecipientName('');
-      setCompletionNotes('');
-      setPaymentRows([]);
-    } catch (err) {
-      setHandoverError(err instanceof Error ? err.message : 'Unable to submit delivery handover.');
-    } finally {
       setActingId(null);
     }
   };
@@ -794,7 +585,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => openHandoverModal(trackedDelivery, trackerState?.status === 'arrival_detected')}
+                onClick={() => setManualArrivalDelivery(trackedDelivery)}
                 className="flex-1 min-w-[180px] min-h-[42px] rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm"
               >
                 <CheckCircle2 className="w-4 h-4" />
@@ -899,8 +690,8 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                         <p className="text-xs text-slate-600 mt-0.5">
                           {d.deliveryNumber}
                           {d.orderNumber ? ` · ${d.orderNumber}` : ''} ·{' '}
-                          <span className="capitalize font-semibold text-[#0A1C3F]">
-                            {d.status.replace('_', ' ')}
+                          <span className="font-semibold text-[#0A1C3F]">
+                            {DELIVERY_WORKFLOW_STAGE_LABELS[resolveDeliveryWorkflowStage(d)]}
                           </span>
                         </p>
                         {d.destinationSnapshot ? (
@@ -978,7 +769,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                                   'accepted',
                                   { uid: user.uid, name: user.displayName || user.email || 'Rider' }
                                 );
-                                await saveDelivery(updated);
+                                await persistDeliveryLocally(updated);
                                 setFeedback({
                                   text: `Accepted ${d.deliveryNumber}. Tap Start Delivery when ready.`,
                                   tone: 'info',
@@ -1002,18 +793,19 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                             onClick={async () => {
                               setActingId(d.id);
                               try {
-                                await saveDelivery({
-                                  ...d,
-                                  status: 'unassigned',
-                                  assignedToUid: null,
-                                  assignedToName: null,
-                                  assignedToRole: null,
-                                  acceptedAt: null,
-                                  updatedAt: Date.now(),
-                                });
+                                const updated = await declineAssignedDelivery(
+                                  d,
+                                  { uid: user.uid, name: user.displayName || user.email || 'Rider' }
+                                );
+                                await persistDeliveryLocally(updated);
                                 setFeedback({
-                                  text: `Declined ${d.deliveryNumber}. Owner can reassign it.`,
+                                  text: `Declined ${d.deliveryNumber}. Returned to the business for reassignment.`,
                                   tone: 'info',
+                                });
+                              } catch (err) {
+                                setFeedback({
+                                  text: err instanceof Error ? err.message : 'Could not decline delivery.',
+                                  tone: 'warning',
                                 });
                               } finally {
                                 setActingId(null);
@@ -1035,7 +827,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                           {startingDeliveryId === d.id || actingId === d.id ? 'Starting...' : 'Start Delivery'}
                         </button>
                       )}
-                      {(d.status === 'in_progress' || d.status === 'arrived') && (
+                      {(d.status === 'in_progress' || d.status === 'arrived' || d.status === 'handover_confirmed') && (
                         <>
                           {!isTracked && (
                             <button
@@ -1050,11 +842,11 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                           <button
                             type="button"
                             disabled={actingId === d.id}
-                            onClick={() => openHandoverModal(d, d.status === 'arrived')}
+                            onClick={() => setManualArrivalDelivery(d)}
                             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-[0_6px_16px_rgba(13,148,136,0.28)] border border-white/25 disabled:opacity-50"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            Handover & Pay
+                            Confirm Arrival
                           </button>
                         </>
                       )}
@@ -1067,293 +859,20 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
         </section>
       </div>
 
-      {/* Two-step Delivery Handover Confirmation -> Payment Capture Modal */}
-      <ModalSheet
-        open={Boolean(handoverDelivery)}
-        onClose={() => {
-          if (!actingId) setHandoverDelivery(null);
-        }}
-        title={handoverStep === 'confirm' ? 'Confirm Delivery Handover' : 'Record Payment Collection'}
-        subtitle={handoverDelivery ? `${handoverDelivery.deliveryNumber} · ${handoverDelivery.customerName}` : undefined}
-        size="md"
-        footer={
-          handoverStep === 'confirm' ? (
-            <button
-              type="button"
-              onClick={handleHandoverConfirmNext}
-              className="w-full min-h-[46px] rounded-full dp-glass-orange-cta text-sm font-bold"
-            >
-              Continue to Payment
-            </button>
-          ) : (
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={Boolean(actingId)}
-                onClick={() => setHandoverStep('confirm')}
-                className="px-5 min-h-[46px] rounded-full dp-glass-control text-sm font-semibold text-[#0A1C3F]"
-              >
-                Back
-              </button>
-              <button
-                type="submit"
-                form="handover-payment-form"
-                disabled={Boolean(actingId)}
-                className="flex-1 min-h-[46px] rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-sm font-bold shadow-[0_6px_18px_rgba(13,148,136,0.3)] border border-white/25 disabled:opacity-50"
-              >
-                {actingId ? 'Submitting...' : 'Confirm & Finish Delivery'}
-              </button>
-            </div>
-          )
-        }
-      >
-        {handoverDelivery && handoverStep === 'confirm' && (
-          <div className="space-y-4">
-            <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 text-xs space-y-1">
-              <div className="flex justify-between">
-                <span className="text-slate-500">Customer</span>
-                <span className="font-bold text-[#0A1C3F]">{handoverDelivery.customerName}</span>
-              </div>
-              {handoverDelivery.orderNumber && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Order Ref</span>
-                  <span className="font-mono font-semibold text-[#0A1C3F]">{handoverDelivery.orderNumber}</span>
-                </div>
-              )}
-              {typeof handoverDelivery.orderTotalMinor === 'number' && handoverDelivery.orderTotalMinor > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Order Total</span>
-                  <span className="font-semibold tabular-nums text-[#0A1C3F]">
-                    {formatMoney(handoverDelivery.orderTotalMinor)}
-                  </span>
-                </div>
-              )}
-              {typeof handoverDelivery.orderAmountPaidMinor === 'number' && handoverDelivery.orderAmountPaidMinor > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Already Paid</span>
-                  <span className="font-semibold tabular-nums text-[#0F766E]">
-                    {formatMoney(handoverDelivery.orderAmountPaidMinor)}
-                  </span>
-                </div>
-              )}
-              <div className="flex justify-between pt-1 border-t border-slate-200 font-bold">
-                <span className="text-[#0A1C3F]">Outstanding to Collect</span>
-                <span className="tabular-nums text-[#0A1C3F]">
-                  {formatMoney(Math.max(0, handoverDelivery.amountToCollectMinor || 0))}
-                </span>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1.5">Delivery Outcome</label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {(
-                  [
-                    { id: 'completed', label: 'Delivered / Handed Over' },
-                    { id: 'customer_refused_payment', label: 'Refused Payment' },
-                    { id: 'customer_unavailable', label: 'Customer Unavailable' },
-                    { id: 'delivery_unsuccessful', label: 'Delivery Unsuccessful' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setDeliveryOutcome(opt.id)}
-                    className={`min-h-[42px] px-3.5 rounded-2xl text-xs font-semibold border transition-colors ${
-                      deliveryOutcome === opt.id
-                        ? 'bg-[#0A1C3F] text-white border-[#0A1C3F]'
-                        : 'bg-white text-[#0A1C3F] border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">
-                Received by (name){deliveryOutcome === 'completed' ? ' *' : ''}
-              </label>
-              <input
-                type="text"
-                value={recipientName}
-                onChange={(e) => setRecipientName(e.target.value)}
-                placeholder="Recipient full name"
-                className="w-full h-11 px-4 rounded-full dp-glass-input text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Handover notes</label>
-              <textarea
-                rows={2}
-                value={completionNotes}
-                onChange={(e) => setCompletionNotes(e.target.value)}
-                placeholder="e.g. Handed over at main gate, verified item count"
-                className="w-full p-3.5 rounded-2xl dp-glass-input text-sm"
-              />
-            </div>
-
-            {handoverError && (
-              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
-                {handoverError}
-              </p>
-            )}
-          </div>
-        )}
-
-        {handoverDelivery && handoverStep === 'payment' && (
-          <form id="handover-payment-form" onSubmit={handleFinalHandoverSubmit} className="space-y-4">
-            {deliveryOutcome !== 'completed' ? (
-              <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-900">
-                Marked as <span className="font-bold">{deliveryOutcome.replace(/_/g, ' ')}</span>. No payment will be recorded for this attempt.
-              </div>
-            ) : (handoverDelivery.amountToCollectMinor || 0) <= 0 ? (
-              <div className="rounded-2xl bg-teal-50 border border-teal-200 p-4 text-xs text-[#0F766E] space-y-1">
-                <p className="font-bold text-sm">Order Paid in Full — KES 0.00 Due</p>
-                <p>No additional payment collection is required at delivery. Confirm to finish.</p>
-              </div>
-            ) : (
-              <>
-                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3 text-xs flex items-center justify-between">
-                  <span className="text-slate-600 font-medium">Outstanding Balance Due</span>
-                  <span className="text-base font-bold text-[#0A1C3F] tabular-nums">
-                    {formatMoney(handoverDelivery.amountToCollectMinor)}
-                  </span>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-[#0A1C3F]">Payment Outcome</label>
-                  <div className="grid grid-cols-2 gap-2">
-                    {(
-                      handoverDelivery.riderRelation === 'external_rider'
-                        ? ([
-                            { id: 'already_paid', label: 'Already Paid' },
-                            { id: 'paid_direct_to_business', label: 'Paid Direct to Business' },
-                            { id: 'awaiting_verification', label: 'Awaiting Verification' },
-                            { id: 'none', label: 'Unpaid / Issue' },
-                          ] as const)
-                        : ([
-                            { id: 'full', label: 'Cash/Pay Collected (Full)' },
-                            { id: 'partial', label: 'Partially Paid' },
-                            { id: 'paid_direct_to_business', label: 'Paid Direct to Business' },
-                            { id: 'awaiting_verification', label: 'Awaiting Verification' },
-                            { id: 'none', label: 'Unpaid' },
-                            { id: 'refused', label: 'Customer Refused' },
-                          ] as const)
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => handleCollectionOutcomeChange(opt.id)}
-                        className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold border transition-colors ${
-                          collectionOutcome === opt.id
-                            ? 'bg-[#FF6B00] text-[#0A1C3F] border-[#FF6B00]'
-                            : 'bg-white text-[#0A1C3F] border-slate-200'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {(collectionOutcome === 'full' || collectionOutcome === 'partial') && (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between">
-                      <p className="text-xs font-bold text-[#0A1C3F] flex items-center gap-1.5">
-                        <Banknote className="w-4 h-4 text-[#0F766E]" />
-                        Actual Payments Received
-                      </p>
-                      <button
-                        type="button"
-                        onClick={addPaymentRow}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#FF6B00] hover:underline"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Split Payment
-                      </button>
-                    </div>
-
-                    {paymentRows.map((row) => (
-                      <div key={row.id} className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-                        <div className="flex items-center gap-2">
-                          <select
-                            value={row.method}
-                            onChange={(e) =>
-                              updatePaymentRow(row.id, { method: e.target.value as CollectionMethod })
-                            }
-                            className="h-10 px-3 rounded-xl border border-slate-300 text-xs font-semibold bg-white"
-                          >
-                            <option value="cash">Cash</option>
-                            <option value="mpesa">M-Pesa</option>
-                            <option value="bank_transfer">Bank Transfer</option>
-                            <option value="other">Other</option>
-                          </select>
-                          <input
-                            type="text"
-                            inputMode="decimal"
-                            placeholder="Amount (KES)"
-                            value={row.amountText}
-                            onChange={(e) => updatePaymentRow(row.id, { amountText: e.target.value })}
-                            className="flex-1 h-10 px-3 rounded-xl border border-slate-300 text-sm tabular-nums"
-                          />
-                          {paymentRows.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => removePaymentRow(row.id)}
-                              className="p-2 text-slate-400 hover:text-red-600"
-                              aria-label="Remove payment line"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
-                        </div>
-                        {row.method === 'mpesa' && (
-                          <input
-                            type="text"
-                            placeholder="M-Pesa transaction code (required, e.g. TJK48X2M9P)"
-                            value={row.reference}
-                            onChange={(e) => updatePaymentRow(row.id, { reference: e.target.value })}
-                            className="w-full h-9 px-3 rounded-xl border border-slate-300 text-xs font-mono uppercase"
-                          />
-                        )}
-                        {row.method === 'bank_transfer' && (
-                          <input
-                            type="text"
-                            placeholder="Bank reference (optional)"
-                            value={row.reference}
-                            onChange={(e) => updatePaymentRow(row.id, { reference: e.target.value })}
-                            className="w-full h-9 px-3 rounded-xl border border-slate-300 text-xs"
-                          />
-                        )}
-                      </div>
-                    ))}
-
-                    <div className="flex items-center justify-between text-xs px-1 font-semibold">
-                      <span className="text-slate-600">Total Entered</span>
-                      <span className="text-[#0A1C3F] tabular-nums">
-                        {formatMoney(parsedPaymentMinorTotal)}
-                      </span>
-                    </div>
-
-                    <p className="text-[0.6875rem] text-slate-500 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
-                      Recorded manually by rider (not automatically verified by M-Pesa API). The business owner or authorized staff will reconcile this submission with the order and sale ledger.
-                    </p>
-                  </div>
-                )}
-              </>
-            )}
-
-            {handoverError && (
-              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
-                {handoverError}
-              </p>
-            )}
-          </form>
-        )}
-      </ModalSheet>
+      {/* Optional pre-arrival prompt when rider manually taps Confirm Arrival before GPS triggers.
+          Once GPS arrival, arrived, or handover_confirmed is persisted, App.tsx renders the locked modal globally. */}
+      {manualArrivalDelivery && manualArrivalDelivery.status === 'in_progress' && !manualArrivalDelivery.gpsArrivalAt && (
+        <MandatoryDeliveryExecutionModal
+          delivery={manualArrivalDelivery}
+          step="arrival"
+          locked={false}
+          onDismissOptional={() => setManualArrivalDelivery(null)}
+          onFinished={(text, tone) => {
+            setManualArrivalDelivery(null);
+            setFeedback({ text, tone });
+          }}
+        />
+      )}
     </div>
   );
 };

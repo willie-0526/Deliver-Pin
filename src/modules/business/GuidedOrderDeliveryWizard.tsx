@@ -8,7 +8,7 @@
  *   5. Delivery Progress Tracker
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -108,6 +108,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
     saveCustomer,
     saveOrderWithDelivery,
     saveDelivery,
+    persistDeliveryLocally,
     recordOrderPayment,
     verifyOrRejectOrderPayment,
     recordExternalRiderFeeExpense,
@@ -117,6 +118,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(initialCustomer);
   const [activeOrderId, setActiveOrderId] = useState<string | null>(initialOrder?.id || null);
   const [activeDeliveryId, setActiveDeliveryId] = useState<string | null>(initialDelivery?.id || null);
+  const draftOrderIdRef = useRef<string | null>(initialOrder?.id || null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -171,6 +173,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
     setSelectedCustomer(initialCustomer);
     setActiveOrderId(initialOrder?.id || null);
     setActiveDeliveryId(initialDelivery?.id || null);
+    draftOrderIdRef.current = initialOrder?.id || null;
     setError(null);
     setNotice(null);
     setAddingCustomer(false);
@@ -338,7 +341,10 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
     setBusy(true);
     try {
       const now = Date.now();
-      const orderId = generateId('ord');
+      if (!draftOrderIdRef.current) {
+        draftOrderIdRef.current = generateId('ord');
+      }
+      const orderId = draftOrderIdRef.current;
       const orderNumber = generateSequenceNumber('ORD');
       const deliveryNumber = generateSequenceNumber('DLV');
       const actorUid = user?.uid || 'local';
@@ -452,7 +458,11 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
                 requiresAdvancePayment: false,
                 updatedAt: Date.now(),
               };
-        await saveDelivery(updated);
+        if (workspaceId !== 'local' && isOnline) {
+          await persistDeliveryLocally(updated);
+        } else {
+          await saveDelivery(updated);
+        }
         setNotice(`Assigned ${updated.deliveryNumber} to you.`);
         setConfirmingAssign(false);
         setStep(4);
@@ -481,7 +491,11 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
                 acceptedAt: null,
                 updatedAt: Date.now(),
               };
-        await saveDelivery(updated);
+        if (workspaceId !== 'local' && isOnline) {
+          await persistDeliveryLocally(updated);
+        } else {
+          await saveDelivery(updated);
+        }
         setNotice(`Sent assignment to ${selectedInternalMember.displayName}. Waiting for acceptance.`);
         setConfirmingAssign(false);
         setStep(4);
@@ -503,7 +517,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
           advancePaymentVerified: advanceVerified,
           actor,
         });
-        await saveDelivery(res.delivery);
+        await persistDeliveryLocally(res.delivery);
         setNotice(
           advanceVerified
             ? `Offer sent to ${selectedExternalRider.displayName}.`
