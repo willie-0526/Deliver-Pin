@@ -49,10 +49,14 @@ import {
   type UserProfile,
 } from './types';
 import {
-  applyPaymentRecordIdempotent,
   buildConvertedSaleFromOrder,
   deliveryCollectionToPaymentRecord,
+  fulfilOrderBeforeSaleConversion,
+  getDeterministicConversionMovementId,
   getDeterministicSaleIdForOrder,
+  isSuccessfulDeliveryHandover,
+  mergeDeliveryStateForReconciliation,
+  mergePaymentRecordsIdempotent,
 } from './orderConversion';
 import {
   assertValidDeliveryTransition,
@@ -2517,6 +2521,8 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
   sale: Sale;
   delivery: Delivery;
   customerBalanceDeltaMinor: number;
+  serverCustomerBalanceDeltaMinor: number;
+  serverCustomerVersion: number | null;
   inventoryMovements: InventoryMovement[];
   updatedProducts: Product[];
   alreadyConverted: boolean;
@@ -2536,8 +2542,19 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
   const sanitizeForWrite = (raw: unknown): Record<string, unknown> =>
     sanitizeFirestoreData(raw) as Record<string, unknown>;
 
+  // Strictly validate localOrderCandidate before we ever restore or merge payments from it.
+  const validLocalOrder =
+    input.localOrderCandidate &&
+    validateOrderMatchesDelivery({
+      order: input.localOrderCandidate,
+      delivery,
+      businessId,
+    }).ok
+      ? input.localOrderCandidate
+      : null;
+
   // Pre-check whether the linked order exists in Firestore; if missing, safely recover
-  // the strictly verified local IndexedDB order before starting the atomic transaction.
+  // the strictly verified local IndexedDB order before running fulfilment & conversion.
   let orderRecoveredFromLocal = false;
   const preOrderSnap = await getDoc(orderRef);
   if (!preOrderSnap.exists()) {
@@ -2587,6 +2604,156 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
     }
   }
 
+  // Track cumulative server customer balance delta across Phase 1 & Phase 2, and separate
+  // local customer balance delta (only collection records NOT already in localOrderCandidate).
+  let totalServerCustomerDelta = 0;
+  let totalLocalCustomerDelta = 0;
+  let latestServerCustomerVersion: number | null = null;
+  const localKnownPaymentIds = new Set(
+    (validLocalOrder?.paymentHistory || []).map((p) => p.id).filter(Boolean)
+  );
+  const localCollectionsDelta = (
+    orderTotalMinor: number,
+    baseLocalPayments: Order['paymentHistory'],
+    baseLocalPaid: number
+  ) =>
+    mergePaymentRecordsIdempotent({
+      totalMinor: orderTotalMinor,
+      basePayments: baseLocalPayments || [],
+      baseAmountPaidMinor: baseLocalPaid || 0,
+      candidatePayments: input.collections
+        .filter((c) => c.amountMinor > 0 && !localKnownPaymentIds.has(c.id))
+        .map((c) => deliveryCollectionToPaymentRecord(c, saleId)),
+    }).customerBalanceDeltaMinor;
+
+  // Phase 1: Validate successful handover, merge any unapplied payments idempotently,
+  // and explicitly persist + commit the order's `fulfilled` state BEFORE converting to a sale.
+  const preCheckResult = await runTransaction(db, async (tx) => {
+    const [orderSnap, delSnap, saleSnap, custSnap] = await Promise.all([
+      tx.get(orderRef),
+      tx.get(delRef),
+      tx.get(saleRef),
+      tx.get(custRef),
+    ]);
+
+    if (!orderSnap.exists()) {
+      throw new Error(buildUnrecoverableOrderErrorMessage(orderId, delivery.deliveryNumber));
+    }
+    const serverOrder = orderSnap.data() as Order;
+    const rawServerDel = delSnap.exists() ? (delSnap.data() as Delivery) : null;
+    const effectiveDelivery = mergeDeliveryStateForReconciliation(rawServerDel, delivery) || delivery;
+    const serverValidation = validateOrderMatchesDelivery({
+      order: serverOrder,
+      delivery: effectiveDelivery,
+      businessId,
+    });
+    if (!serverValidation.ok) {
+      throw new Error(serverValidation.message);
+    }
+
+    const rawExistingSale = saleSnap.exists() ? (saleSnap.data() as Sale) : null;
+    const existingSale =
+      rawExistingSale &&
+      rawExistingSale.businessId === businessId &&
+      rawExistingSale.orderId === serverOrder.id
+        ? rawExistingSale
+        : null;
+
+    // If a deterministic Sale already exists, skip Phase 1 and let Phase 2 finalize idempotently.
+    if (existingSale) {
+      return { phase1Committed: false, serverCustomerDelta: 0, serverCustomerVersion: null };
+    }
+
+    if (!isSuccessfulDeliveryHandover(effectiveDelivery)) {
+      const outcomeNote =
+        effectiveDelivery.deliveryOutcome && effectiveDelivery.deliveryOutcome !== 'completed'
+          ? ` (outcome: ${effectiveDelivery.deliveryOutcome.replace(/_/g, ' ')})`
+          : ` (delivery status: ${effectiveDelivery.status.replace(/_/g, ' ')})`;
+      throw new Error(
+        `Order ${serverOrder.orderNumber} cannot be fulfilled because delivery ${effectiveDelivery.deliveryNumber} has not been successfully handed over${outcomeNote}.`
+      );
+    }
+
+    const needsFulfilWrite = serverOrder.status !== 'fulfilled';
+    const candidatePayments = [
+      ...(validLocalOrder?.paymentHistory || []),
+      ...input.collections
+        .filter((c) => c.amountMinor > 0)
+        .map((c) => deliveryCollectionToPaymentRecord(c, saleId)),
+    ];
+    const mergedPay = mergePaymentRecordsIdempotent({
+      totalMinor: serverOrder.totalMinor,
+      basePayments: serverOrder.paymentHistory || [],
+      baseAmountPaidMinor: serverOrder.amountPaidMinor || 0,
+      candidatePayments,
+    });
+
+    if (!needsFulfilWrite && mergedPay.appliedCount === 0 && rawServerDel?.status === effectiveDelivery.status) {
+      return { phase1Committed: false, serverCustomerDelta: 0, serverCustomerVersion: null };
+    }
+
+    const now = Date.now();
+    const orderWithPayments: Order = {
+      ...serverOrder,
+      deliveryRequired: true,
+      deliveryId: serverOrder.deliveryId || effectiveDelivery.id,
+      paymentHistory: mergedPay.paymentHistory,
+      amountPaidMinor: mergedPay.amountPaidMinor,
+      paymentStatus: mergedPay.paymentStatus,
+      updatedAt: now,
+      version: (serverOrder.version || 1) + 1,
+    };
+    const { order: fulfilledOrder } = fulfilOrderBeforeSaleConversion({
+      order: orderWithPayments,
+      delivery: effectiveDelivery,
+      actorUid: actor.uid,
+      actorName: actor.name,
+      nowMs: now,
+    });
+
+    tx.set(orderRef, sanitizeForWrite(fulfilledOrder), { merge: true });
+    tx.set(
+      delRef,
+      sanitizeForWrite({
+        ...effectiveDelivery,
+        orderNumber: fulfilledOrder.orderNumber,
+        orderTotalMinor: fulfilledOrder.totalMinor,
+        orderAmountPaidMinor: mergedPay.amountPaidMinor,
+        amountToCollectMinor: Math.max(0, fulfilledOrder.totalMinor - mergedPay.amountPaidMinor),
+        updatedAt: now,
+        version: (rawServerDel?.version || effectiveDelivery.version || 1) + 1,
+      }),
+      { merge: true }
+    );
+
+    let nextCustVersion: number | null = null;
+    if (mergedPay.customerBalanceDeltaMinor !== 0 && custSnap.exists()) {
+      const cust = custSnap.data() as { outstandingBalanceMinor: number; version?: number };
+      nextCustVersion = (cust.version || 1) + 1;
+      tx.update(custRef, {
+        outstandingBalanceMinor: Math.max(
+          0,
+          (cust.outstandingBalanceMinor || 0) + mergedPay.customerBalanceDeltaMinor
+        ),
+        updatedAt: now,
+        version: nextCustVersion,
+      });
+    }
+
+    return {
+      phase1Committed: true,
+      serverCustomerDelta: mergedPay.customerBalanceDeltaMinor,
+      serverCustomerVersion: nextCustVersion,
+    };
+  });
+
+  totalServerCustomerDelta += preCheckResult.serverCustomerDelta;
+  if (preCheckResult.serverCustomerVersion !== null) {
+    latestServerCustomerVersion = preCheckResult.serverCustomerVersion;
+  }
+
+  // Phase 2: Confirm fulfilled state is committed in Firestore, then atomically convert
+  // the fulfilled order into a single deterministic Sale with idempotent inventory deduction.
   const txResult = await runTransaction(db, async (tx) => {
     const [orderSnap, delSnap, saleSnap, custSnap] = await Promise.all([
       tx.get(orderRef),
@@ -2599,10 +2766,11 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
       throw new Error(buildUnrecoverableOrderErrorMessage(orderId, delivery.deliveryNumber));
     }
     const serverOrder = orderSnap.data() as Order;
-    const serverDel = delSnap.exists() ? (delSnap.data() as Delivery) : delivery;
+    const rawServerDel = delSnap.exists() ? (delSnap.data() as Delivery) : null;
+    const effectiveDelivery = mergeDeliveryStateForReconciliation(rawServerDel, delivery) || delivery;
     const serverValidation = validateOrderMatchesDelivery({
       order: serverOrder,
-      delivery: serverDel,
+      delivery: effectiveDelivery,
       businessId,
     });
     if (!serverValidation.ok) {
@@ -2618,49 +2786,77 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
         : null;
     const now = Date.now();
 
-    // 1. Apply any unapplied delivery collection payments idempotently
-    let workingPayments = [...(existingSale?.paymentHistory || serverOrder.paymentHistory || [])];
-    let workingPaid = existingSale?.amountPaidMinor ?? serverOrder.amountPaidMinor ?? 0;
-    let totalCustomerBalanceDelta = 0;
-
-    for (const col of input.collections) {
-      if (col.amountMinor <= 0) continue;
-      const paymentRecord = deliveryCollectionToPaymentRecord(col, existingSale?.id || saleId);
-      const res = applyPaymentRecordIdempotent({
-        totalMinor: serverOrder.totalMinor,
-        existingPayments: workingPayments,
-        existingAmountPaidMinor: workingPaid,
-        record: paymentRecord,
-      });
-      workingPayments = res.paymentHistory;
-      workingPaid = res.amountPaidMinor;
-      totalCustomerBalanceDelta += res.customerBalanceDeltaMinor;
+    // Check deterministic inventory movement docs inside the transaction so concurrent devices
+    // can never deduct stock twice even if local `existingMovements` is stale.
+    const existingMovementDocs: InventoryMovement[] = [...(input.existingMovements || [])];
+    if (!existingSale && input.deductInventory && !serverOrder.inventoryDeducted) {
+      const mvRefs = serverOrder.items
+        .filter((item) => Boolean(item.productId) && item.quantity > 0)
+        .map((item) =>
+          doc(
+            db,
+            `businesses/${businessId}/inventoryMovements`,
+            getDeterministicConversionMovementId(serverOrder.id, item.id)
+          )
+        );
+      if (mvRefs.length > 0) {
+        const mvSnaps = await Promise.all(mvRefs.map((ref) => tx.get(ref)));
+        for (const snap of mvSnaps) {
+          if (snap.exists()) {
+            existingMovementDocs.push(snap.data() as InventoryMovement);
+          }
+        }
+      }
     }
+
+    // 1. Merge any remaining unapplied payments idempotently (collections + verified local order)
+    const candidatePayments = [
+      ...(validLocalOrder?.paymentHistory || []),
+      ...input.collections
+        .filter((c) => c.amountMinor > 0)
+        .map((c) => deliveryCollectionToPaymentRecord(c, existingSale?.id || saleId)),
+    ];
+    const basePayments = existingSale?.paymentHistory || serverOrder.paymentHistory || [];
+    const basePaid = existingSale?.amountPaidMinor ?? serverOrder.amountPaidMinor ?? 0;
+    const mergedPay = mergePaymentRecordsIdempotent({
+      totalMinor: serverOrder.totalMinor,
+      basePayments,
+      baseAmountPaidMinor: basePaid,
+      candidatePayments,
+    });
+
+    const localDelta = localCollectionsDelta(
+      serverOrder.totalMinor,
+      validLocalOrder?.paymentHistory || basePayments,
+      validLocalOrder?.amountPaidMinor ?? basePaid
+    );
 
     const orderWithPayments: Order = {
       ...serverOrder,
       deliveryRequired: true,
-      deliveryId: serverOrder.deliveryId || serverDel.id,
+      deliveryId: serverOrder.deliveryId || effectiveDelivery.id,
       // If a deterministic Sale already exists from an interrupted prior attempt, attach its link
       // so buildConvertedSaleFromOrder returns alreadyConverted: true without creating a duplicate.
       saleId: serverOrder.saleId || existingSale?.id || null,
       saleNumber: serverOrder.saleNumber || existingSale?.saleNumber || null,
-      paymentHistory: workingPayments,
-      amountPaidMinor: workingPaid,
-      deliveryCompletedAt: serverDel.completedAt || now,
+      paymentHistory: mergedPay.paymentHistory,
+      amountPaidMinor: mergedPay.amountPaidMinor,
+      paymentStatus: mergedPay.paymentStatus,
+      deliveryCompletedAt: effectiveDelivery.completedAt || effectiveDelivery.handoverConfirmedAt || now,
     };
 
-    // 2. Convert fulfilled order -> single Sale (idempotent!)
+    // 2. Convert strictly fulfilled order -> single Sale (markFulfilledNow is FALSE so fulfilment
+    //    check is genuinely enforced — Phase 1 must have committed `status: 'fulfilled'`).
     const conversion = buildConvertedSaleFromOrder({
       order: orderWithPayments,
       existingSale,
-      delivery: serverDel,
+      delivery: effectiveDelivery,
       actorUid: actor.uid,
       actorName: actor.name,
       products: input.products,
-      existingMovements: input.existingMovements,
+      existingMovements: existingMovementDocs,
       deductInventory: input.deductInventory,
-      markFulfilledNow: serverDel.status === 'completed',
+      markFulfilledNow: false,
       nowMs: now,
     });
 
@@ -2668,38 +2864,42 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
     const finalSale: Sale = conversion.alreadyConverted
       ? {
           ...conversion.sale,
-          paymentHistory: workingPayments,
-          amountPaidMinor: workingPaid,
-          paymentStatus: conversion.order.paymentStatus || conversion.sale.paymentStatus,
-          deliveryId: conversion.sale.deliveryId || serverDel.id,
-          updatedAt: totalCustomerBalanceDelta !== 0 ? now : conversion.sale.updatedAt,
-          version: totalCustomerBalanceDelta !== 0 ? (conversion.sale.version || 1) + 1 : conversion.sale.version,
+          paymentHistory: mergedPay.paymentHistory,
+          amountPaidMinor: mergedPay.amountPaidMinor,
+          paymentStatus: mergedPay.paymentStatus || conversion.sale.paymentStatus,
+          deliveryId: conversion.sale.deliveryId || effectiveDelivery.id,
+          updatedAt: mergedPay.customerBalanceDeltaMinor !== 0 ? now : conversion.sale.updatedAt,
+          version:
+            mergedPay.customerBalanceDeltaMinor !== 0
+              ? (conversion.sale.version || 1) + 1
+              : conversion.sale.version,
         }
       : conversion.sale;
 
     const finalOrder: Order = {
       ...conversion.order,
       deliveryRequired: true,
-      deliveryId: conversion.order.deliveryId || serverDel.id,
+      deliveryId: conversion.order.deliveryId || effectiveDelivery.id,
       saleId: finalSale.id,
       saleNumber: finalSale.saleNumber,
-      paymentHistory: workingPayments,
-      amountPaidMinor: workingPaid,
+      paymentHistory: mergedPay.paymentHistory,
+      amountPaidMinor: mergedPay.amountPaidMinor,
+      paymentStatus: mergedPay.paymentStatus,
       updatedAt: now,
     };
 
     const finalDelivery: Delivery = {
-      ...serverDel,
+      ...effectiveDelivery,
       orderNumber: finalOrder.orderNumber,
       orderTotalMinor: finalOrder.totalMinor,
-      orderAmountPaidMinor: workingPaid,
-      amountToCollectMinor: Math.max(0, finalOrder.totalMinor - workingPaid),
+      orderAmountPaidMinor: mergedPay.amountPaidMinor,
+      amountToCollectMinor: Math.max(0, finalOrder.totalMinor - mergedPay.amountPaidMinor),
       collectionPendingReconciliation: false,
       reconciledAt: now,
       reconciledSaleId: finalSale.id,
       reconciliationError: null,
       updatedAt: now,
-      version: (serverDel.version || 1) + 1,
+      version: (rawServerDel?.version || effectiveDelivery.version || 1) + 1,
     };
 
     // 3. Persist writes atomically
@@ -2707,12 +2907,17 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
     tx.set(saleRef, sanitizeForWrite(finalSale), { merge: true });
     tx.set(delRef, sanitizeForWrite(finalDelivery), { merge: true });
 
-    if (totalCustomerBalanceDelta !== 0 && custSnap.exists()) {
+    let nextCustVersion: number | null = null;
+    if (mergedPay.customerBalanceDeltaMinor !== 0 && custSnap.exists()) {
       const cust = custSnap.data() as { outstandingBalanceMinor: number; version?: number };
+      nextCustVersion = (cust.version || 1) + 1;
       tx.update(custRef, {
-        outstandingBalanceMinor: Math.max(0, (cust.outstandingBalanceMinor || 0) + totalCustomerBalanceDelta),
+        outstandingBalanceMinor: Math.max(
+          0,
+          (cust.outstandingBalanceMinor || 0) + mergedPay.customerBalanceDeltaMinor
+        ),
         updatedAt: now,
-        version: (cust.version || 1) + 1,
+        version: nextCustVersion,
       });
     }
 
@@ -2727,15 +2932,31 @@ export async function reconcileDeliveryToOrderAndSaleAtomic(input: {
       order: finalOrder,
       sale: finalSale,
       delivery: finalDelivery,
-      customerBalanceDeltaMinor: totalCustomerBalanceDelta,
+      serverCustomerBalanceDeltaMinor: mergedPay.customerBalanceDeltaMinor,
+      localCustomerBalanceDeltaMinor: localDelta,
+      serverCustomerVersion: nextCustVersion,
       inventoryMovements: conversion.inventoryMovements,
       updatedProducts: conversion.updatedProducts,
       alreadyConverted: conversion.alreadyConverted,
     };
   });
 
+  totalServerCustomerDelta += txResult.serverCustomerBalanceDeltaMinor;
+  totalLocalCustomerDelta += txResult.localCustomerBalanceDeltaMinor;
+  if (txResult.serverCustomerVersion !== null) {
+    latestServerCustomerVersion = txResult.serverCustomerVersion;
+  }
+
   return {
-    ...txResult,
+    order: txResult.order,
+    sale: txResult.sale,
+    delivery: txResult.delivery,
+    customerBalanceDeltaMinor: totalLocalCustomerDelta,
+    serverCustomerBalanceDeltaMinor: totalServerCustomerDelta,
+    serverCustomerVersion: latestServerCustomerVersion,
+    inventoryMovements: txResult.inventoryMovements,
+    updatedProducts: txResult.updatedProducts,
+    alreadyConverted: txResult.alreadyConverted,
     orderRecoveredFromLocal,
   };
 }

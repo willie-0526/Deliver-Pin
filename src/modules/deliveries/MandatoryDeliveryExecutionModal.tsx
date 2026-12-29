@@ -572,7 +572,9 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
 
         if (delivery.orderId) {
           try {
-            const rec = await reconcileDeliveryToOrderAndSale(delivery.id);
+            const rec = await reconcileDeliveryToOrderAndSale(delivery.id, {
+              deliveryOverride: completedDelivery,
+            });
             clearDeliveryFlowDraft(delivery.businessId || workspaceId, delivery.id);
             const recovered = rec.orderRecoveredFromLocal ? ' (recovered missing order)' : '';
             onFinished?.(

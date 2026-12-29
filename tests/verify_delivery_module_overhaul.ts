@@ -356,7 +356,8 @@ test('MandatoryDeliveryExecutionModal enforces non-dismissible lock, external no
   assert.ok(src.includes('if (e.key === \'Escape\')'));
   assert.ok(src.includes('External riders cannot collect cash'));
   assert.ok(src.includes('recordOrderPayment(delivery.orderId, record)'));
-  assert.ok(src.includes('reconcileDeliveryToOrderAndSale(delivery.id)'));
+  assert.ok(src.includes('reconcileDeliveryToOrderAndSale(delivery.id,'));
+  assert.ok(src.includes('deliveryOverride: completedDelivery'));
   assert.ok(src.includes('clearDeliveryFlowDraft('));
   assert.ok(src.includes('saveDeliveryFlowDraft('));
   assert.ok(src.includes('persistDeliveryLocally(synced)'));

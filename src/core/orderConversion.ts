@@ -457,3 +457,262 @@ export function deliveryCollectionToPaymentRecord(
 export function generateDeliveryCollectionId(deliveryId: string): string {
   return generateId(`dcol_${deliveryId.slice(-6)}`);
 }
+
+const DELIVERY_RECONCILE_STATUS_RANK: Record<Delivery['status'], number> = {
+  unassigned: 0,
+  expired: 0,
+  reassigned: 0,
+  offered: 0,
+  pending_acceptance: 0,
+  assigned: 0,
+  accepted: 0,
+  in_progress: 1,
+  arrived: 2,
+  handover_confirmed: 3,
+  payment_pending_verification: 4,
+  completed: 5,
+  failed: 6,
+  cancelled: 7,
+};
+
+/**
+ * Strictly checks whether a delivery represents a successful handover eligible to fulfil an order.
+ * NEVER uses payment completion (`amountPaidMinor` / `paymentStatus`) as proof of fulfilment.
+ * Rejects failed, refused, unavailable, wrong-address, damaged, cancelled, or unconfirmed deliveries.
+ */
+export function isSuccessfulDeliveryHandover(
+  delivery: Pick<
+    Delivery,
+    'status' | 'deliveryOutcome' | 'handoverConfirmedAt' | 'deletedAt'
+  > | null | undefined
+): boolean {
+  if (!delivery || delivery.deletedAt) return false;
+  if (delivery.deliveryOutcome && delivery.deliveryOutcome !== 'completed') {
+    return false;
+  }
+  if (delivery.status === 'completed' || delivery.status === 'payment_pending_verification') {
+    return true;
+  }
+  if (delivery.status === 'handover_confirmed') {
+    return delivery.deliveryOutcome === 'completed' && Boolean(delivery.handoverConfirmedAt);
+  }
+  return false;
+}
+
+/**
+ * Safely resolves Firestore vs IndexedDB delivery state disagreement during reconciliation:
+ *  - Mismatched business or delivery IDs never merge (prefers server record).
+ *  - Cancelled or failed/unsuccessful outcomes ALWAYS win (safety against converting a failed delivery).
+ *  - Otherwise picks the furthest-along confirmed progress state while preserving timestamps & sale links.
+ */
+export function mergeDeliveryStateForReconciliation(
+  serverDelivery: Delivery | null | undefined,
+  localDelivery: Delivery | null | undefined
+): Delivery | null {
+  if (!serverDelivery && !localDelivery) return null;
+  if (!serverDelivery) return localDelivery ?? null;
+  if (!localDelivery) return serverDelivery;
+  if (
+    serverDelivery.businessId !== localDelivery.businessId ||
+    serverDelivery.id !== localDelivery.id
+  ) {
+    return serverDelivery;
+  }
+
+  const serverCancelled = serverDelivery.status === 'cancelled';
+  const localCancelled = localDelivery.status === 'cancelled';
+  if (serverCancelled) return serverDelivery;
+  if (localCancelled) return localDelivery;
+
+  const serverFailed =
+    serverDelivery.status === 'failed' ||
+    Boolean(serverDelivery.deliveryOutcome && serverDelivery.deliveryOutcome !== 'completed');
+  const localFailed =
+    localDelivery.status === 'failed' ||
+    Boolean(localDelivery.deliveryOutcome && localDelivery.deliveryOutcome !== 'completed');
+  if (serverFailed) return serverDelivery;
+  if (localFailed) return localDelivery;
+
+  const serverRank = DELIVERY_RECONCILE_STATUS_RANK[serverDelivery.status] ?? 0;
+  const localRank = DELIVERY_RECONCILE_STATUS_RANK[localDelivery.status] ?? 0;
+  const primary = localRank > serverRank ? localDelivery : serverDelivery;
+  const secondary = primary === localDelivery ? serverDelivery : localDelivery;
+
+  return {
+    ...secondary,
+    ...primary,
+    handoverConfirmedAt: primary.handoverConfirmedAt || secondary.handoverConfirmedAt || null,
+    completedAt: primary.completedAt || secondary.completedAt || null,
+    deliveryOutcome: primary.deliveryOutcome || secondary.deliveryOutcome,
+    collectionOutcome: primary.collectionOutcome || secondary.collectionOutcome,
+    recipientConfirmationName:
+      primary.recipientConfirmationName || secondary.recipientConfirmationName || '',
+    completionNotes: primary.completionNotes || secondary.completionNotes || '',
+    reconciledSaleId: primary.reconciledSaleId || secondary.reconciledSaleId || null,
+    reconciledAt: primary.reconciledAt || secondary.reconciledAt || null,
+    version: Math.max(serverDelivery.version || 1, localDelivery.version || 1),
+  };
+}
+
+/**
+ * Merges candidate PaymentRecords (e.g. from local IndexedDB order payments or deliveryCollections)
+ * into a base payment history strictly deduplicated by PaymentRecord.id.
+ * Returns customerBalanceDeltaMinor ONLY for genuinely newly applied payment IDs.
+ */
+export function mergePaymentRecordsIdempotent(input: {
+  totalMinor: number;
+  basePayments: ReadonlyArray<PaymentRecord>;
+  baseAmountPaidMinor: number;
+  candidatePayments: ReadonlyArray<PaymentRecord>;
+}): {
+  paymentHistory: PaymentRecord[];
+  amountPaidMinor: number;
+  paymentStatus: Sale['paymentStatus'];
+  customerBalanceDeltaMinor: number;
+  appliedCount: number;
+} {
+  let workingPayments = [...input.basePayments];
+  let workingPaid =
+    workingPayments.length > 0
+      ? computeNetPaidFromPayments(workingPayments, input.totalMinor)
+      : Math.min(Math.max(0, Math.round(input.totalMinor)), Math.max(0, Math.round(input.baseAmountPaidMinor || 0)));
+  let totalDelta = 0;
+  let appliedCount = 0;
+
+  for (const record of input.candidatePayments) {
+    if (!record || !record.id) continue;
+    const res = applyPaymentRecordIdempotent({
+      totalMinor: input.totalMinor,
+      existingPayments: workingPayments,
+      existingAmountPaidMinor: workingPaid,
+      record,
+    });
+    workingPayments = res.paymentHistory;
+    workingPaid = res.amountPaidMinor;
+    totalDelta += res.customerBalanceDeltaMinor;
+    if (res.applied) appliedCount += 1;
+  }
+
+  return {
+    paymentHistory: workingPayments,
+    amountPaidMinor: workingPaid,
+    paymentStatus: computePaymentStatus(input.totalMinor, workingPaid),
+    customerBalanceDeltaMinor: totalDelta,
+    appliedCount,
+  };
+}
+
+/**
+ * Explicitly transitions an order to `fulfilled` strictly after verifying a successful delivery handover.
+ * NEVER infers fulfilment from payment status alone.
+ */
+export function fulfilOrderBeforeSaleConversion(input: {
+  order: Order;
+  delivery: Delivery;
+  actorUid: string;
+  actorName: string;
+  nowMs?: number;
+}): { order: Order; changed: boolean } {
+  const { order, delivery, actorUid } = input;
+  const now = input.nowMs ?? Date.now();
+
+  if (order.deletedAt) {
+    throw new Error('Cannot fulfil a deleted order.');
+  }
+  if (order.status === 'cancelled') {
+    throw new Error(`Order ${order.orderNumber} is cancelled and cannot be fulfilled.`);
+  }
+  if (order.businessId !== delivery.businessId) {
+    throw new Error(`Order ${order.orderNumber} belongs to a different business than delivery ${delivery.deliveryNumber}.`);
+  }
+  if (order.id !== delivery.orderId) {
+    throw new Error(`Order ${order.orderNumber} does not match delivery ${delivery.deliveryNumber}.`);
+  }
+  if (order.customerId !== delivery.customerId) {
+    throw new Error(`Order ${order.orderNumber} belongs to a different customer than delivery ${delivery.deliveryNumber}.`);
+  }
+  if (!isSuccessfulDeliveryHandover(delivery)) {
+    const outcomeNote =
+      delivery.deliveryOutcome && delivery.deliveryOutcome !== 'completed'
+        ? ` (outcome: ${delivery.deliveryOutcome.replace(/_/g, ' ')})`
+        : ` (delivery status: ${delivery.status.replace(/_/g, ' ')})`;
+    throw new Error(
+      `Order ${order.orderNumber} cannot be fulfilled because delivery ${delivery.deliveryNumber} has not been successfully handed over${outcomeNote}.`
+    );
+  }
+
+  const alreadyFulfilled = order.status === 'fulfilled';
+  const nextOrder: Order = {
+    ...order,
+    status: 'fulfilled',
+    deliveryRequired: true,
+    deliveryId: order.deliveryId || delivery.id,
+    fulfilledAt: order.fulfilledAt || delivery.completedAt || delivery.handoverConfirmedAt || now,
+    fulfilledBy: order.fulfilledBy || actorUid,
+    deliveryCompletedAt:
+      delivery.completedAt || delivery.handoverConfirmedAt || order.deliveryCompletedAt || now,
+    ...(alreadyFulfilled
+      ? {}
+      : {
+          updatedAt: now,
+          version: (order.version || 1) + 1,
+        }),
+  };
+
+  return { order: nextOrder, changed: !alreadyFulfilled };
+}
+
+/**
+ * Pure, atomic-ready Order -> Sale conversion sequence:
+ *  1. If already converted to `existingSale`, returns idempotently without duplicating sale/payments/stock.
+ *  2. Otherwise strictly verifies successful handover and explicitly fulfils the order first.
+ *  3. Converts ONLY the fulfilled order (`markFulfilledNow: false`) so the fulfilment gate is never bypassed.
+ */
+export function executeFulfilledOrderToSaleSequence(input: {
+  order: Order;
+  delivery: Delivery;
+  actorUid: string;
+  actorName: string;
+  existingSale?: Sale | null;
+  products?: Product[];
+  existingMovements?: InventoryMovement[];
+  deductInventory?: boolean;
+  nowMs?: number;
+  saleNumber?: string;
+}): ConversionResult {
+  const { order, delivery, existingSale } = input;
+  const now = input.nowMs ?? Date.now();
+
+  if (existingSale && existingSale.businessId === order.businessId && existingSale.orderId === order.id) {
+    return buildConvertedSaleFromOrder({
+      ...input,
+      order: {
+        ...order,
+        saleId: order.saleId || existingSale.id,
+        saleNumber: order.saleNumber || existingSale.saleNumber,
+      },
+      existingSale,
+      markFulfilledNow: false,
+      nowMs: now,
+    });
+  }
+
+  const { order: fulfilledOrder } = fulfilOrderBeforeSaleConversion({
+    order,
+    delivery,
+    actorUid: input.actorUid,
+    actorName: input.actorName,
+    nowMs: now,
+  });
+
+  if (fulfilledOrder.status !== 'fulfilled') {
+    throw new Error(`Order ${order.orderNumber} must be fulfilled before converting to a sale.`);
+  }
+
+  return buildConvertedSaleFromOrder({
+    ...input,
+    order: fulfilledOrder,
+    markFulfilledNow: false,
+    nowMs: now,
+  });
+}

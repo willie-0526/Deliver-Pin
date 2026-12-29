@@ -419,6 +419,10 @@ export const localDb = {
     const rows = await db.getAllFromIndex('sales', 'by-business', businessId);
     return rows.filter((r) => !r.deletedAt).sort((a, b) => b.createdAt - a.createdAt);
   },
+  async getSale(id: string): Promise<Sale | undefined> {
+    const db = await getDb();
+    return db.get('sales', id);
+  },
   async putSale(sale: Sale): Promise<void> {
     const db = await getDb();
     await db.put('sales', sale);

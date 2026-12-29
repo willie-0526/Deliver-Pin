@@ -51,6 +51,9 @@ import {
   buildConvertedSaleFromOrder,
   computeCustomerBalanceDeltaForOrderCancel,
   deliveryCollectionToPaymentRecord,
+  fulfilOrderBeforeSaleConversion,
+  getDeterministicSaleIdForOrder,
+  mergeDeliveryStateForReconciliation,
 } from './orderConversion';
 import { auth, db, googleProvider, handleFirestoreError, OperationType, testConnection } from './firebase';
 import { localDb } from './localDb';
@@ -299,7 +302,7 @@ interface AppContextValue {
   cancelOrder: (orderId: string, reason?: string) => Promise<Order>;
   reconcileDeliveryToOrderAndSale: (
     deliveryId: string,
-    options?: { deductInventory?: boolean }
+    options?: { deductInventory?: boolean; deliveryOverride?: Delivery | null }
   ) => Promise<{
     order: Order;
     sale: Sale;
@@ -2695,12 +2698,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const actorUid = user?.uid || 'local';
       const actorName = user?.displayName || activeMembership?.displayName || 'Business';
 
-      const targetOrder = orders.find((o) => o.id === orderId);
+      const targetOrder = (await localDb.getOrder(orderId)) || orders.find((o) => o.id === orderId);
       if (!targetOrder) throw new Error('Order not found.');
 
-      const existingSale = targetOrder.saleId ? sales.find((s) => s.id === targetOrder.saleId) || null : null;
+      const existingSale = targetOrder.saleId
+        ? (await localDb.getSale(targetOrder.saleId)) || sales.find((s) => s.id === targetOrder.saleId) || null
+        : null;
       const linkedDelivery =
-        options?.delivery || (targetOrder.deliveryId ? deliveries.find((d) => d.id === targetOrder.deliveryId) || null : null);
+        options?.delivery ||
+        (targetOrder.deliveryId
+          ? (await localDb.getDelivery(targetOrder.deliveryId)) ||
+            deliveries.find((d) => d.id === targetOrder.deliveryId) ||
+            null
+          : null);
 
       const conversion = buildConvertedSaleFromOrder({
         order: targetOrder,
@@ -2790,7 +2800,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       record: PaymentRecord
     ): Promise<{ order: Order; applied: boolean; alreadyApplied: boolean; overpaymentMinor: number }> => {
       const bizId = workspaceId;
-      const targetOrder = orders.find((o) => o.id === orderId);
+      const targetOrder = (await localDb.getOrder(orderId)) || orders.find((o) => o.id === orderId);
       if (!targetOrder) throw new Error('Order not found.');
       if (targetOrder.status === 'cancelled') {
         throw new Error('Cannot record payments on a cancelled order.');
@@ -2840,9 +2850,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       // Sync linked open delivery's amountToCollectMinor & verification gate
-      const linkedDel = targetOrder.deliveryId
-        ? deliveries.find((d) => d.id === targetOrder.deliveryId && !['completed', 'cancelled'].includes(d.status))
+      const rawLinkedDel = targetOrder.deliveryId
+        ? (await localDb.getDelivery(targetOrder.deliveryId)) ||
+          deliveries.find((d) => d.id === targetOrder.deliveryId)
         : undefined;
+      const linkedDel =
+        rawLinkedDel && !['completed', 'cancelled'].includes(rawLinkedDel.status)
+          ? rawLinkedDel
+          : undefined;
       let updatedDelivery: Delivery | null = null;
       if (linkedDel) {
         updatedDelivery = {
@@ -3218,7 +3233,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const reconcileDeliveryToOrderAndSale = useCallback(
     async (
       deliveryId: string,
-      options?: { deductInventory?: boolean }
+      options?: { deductInventory?: boolean; deliveryOverride?: Delivery | null }
     ): Promise<{
       order: Order;
       sale: Sale;
@@ -3231,13 +3246,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         uid: user?.uid || 'local',
         name: user?.displayName || activeMembership?.displayName || 'Business',
       };
-      const targetDel =
-        deliveries.find((d) => d.id === deliveryId) ||
-        (await localDb.getDelivery(deliveryId));
+      const storedDel =
+        (await localDb.getDelivery(deliveryId)) || deliveries.find((d) => d.id === deliveryId) || null;
+      const targetDel = mergeDeliveryStateForReconciliation(storedDel, options?.deliveryOverride ?? null);
       if (!targetDel) throw new Error('Delivery not found.');
       if (!targetDel.orderId) throw new Error('This delivery is not linked to an order.');
 
-      const cols = deliveryCollections.filter((c) => c.deliveryId === deliveryId);
+      // Merge fresh IndexedDB collections with in-memory React state (deduplicated by ID)
+      const storedCols = await localDb.listDeliveryCollectionsByDelivery(deliveryId).catch(() => []);
+      const colMap = new Map<string, DeliveryCollectionRecord>();
+      for (const c of storedCols) colMap.set(c.id, c);
+      for (const c of deliveryCollections.filter((r) => r.deliveryId === deliveryId)) {
+        if (!colMap.has(c.id)) colMap.set(c.id, c);
+      }
+      const cols = [...colMap.values()];
       const localOrderCandidate =
         (await localDb.getOrder(targetDel.orderId)) ||
         orders.find((o) => o.id === targetDel.orderId) ||
@@ -3255,7 +3277,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       };
 
-      // Prefer atomic Firestore transaction when online in a cloud business
+      // Prefer atomic Firestore two-phase fulfil+convert when online in a cloud business
       if (bizId !== 'local' && isOnline && user) {
         try {
           const res = await reconcileDeliveryToOrderAndSaleAtomic({
@@ -3283,10 +3305,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             movements: res.inventoryMovements,
             updatedProducts: res.updatedProducts,
           });
-          // Clear any superseded queued outbox items for the already-committed order/sale/delivery
+          // Clear any superseded queued outbox items for the already-committed order/sale/delivery/customer
           await removePendingSyncForEntity(bizId, 'orders', res.order.id, res.order.version);
           await removePendingSyncForEntity(bizId, 'sales', res.sale.id, res.sale.version);
           await removePendingSyncForEntity(bizId, 'deliveries', res.delivery.id, res.delivery.version);
+          if (res.serverCustomerVersion !== null && res.order.customerId) {
+            await removePendingSyncForEntity(
+              bizId,
+              'customers',
+              res.order.customerId,
+              res.serverCustomerVersion
+            );
+          }
 
           setOrders((prev) => [res.order, ...prev.filter((o) => o.id !== res.order.id)].sort((a, b) => b.createdAt - a.createdAt));
           setSales((prev) => [res.sale, ...prev.filter((s) => s.id !== res.sale.id)].sort((a, b) => b.createdAt - a.createdAt));
@@ -3357,20 +3387,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         totalCustomerBalanceDelta += applied.customerBalanceDeltaMinor;
       }
 
-      const existingSale = targetOrder.saleId
-        ? sales.find((s) => s.id === targetOrder.saleId) || null
-        : sales.find((s) => s.orderId === targetOrder.id && s.businessId === bizId) || null;
+      const deterministicSaleId = getDeterministicSaleIdForOrder(targetOrder.id);
+      const rawExistingSale = targetOrder.saleId
+        ? (await localDb.getSale(targetOrder.saleId)) || sales.find((s) => s.id === targetOrder.saleId) || null
+        : (await localDb.getSale(deterministicSaleId)) ||
+          sales.find((s) => s.orderId === targetOrder.id && s.businessId === bizId) ||
+          null;
+      const existingSale =
+        rawExistingSale &&
+        rawExistingSale.businessId === bizId &&
+        rawExistingSale.orderId === targetOrder.id
+          ? rawExistingSale
+          : null;
+
+      let orderForConversion: Order = {
+        ...targetOrder,
+        deliveryRequired: true,
+        deliveryId: targetOrder.deliveryId || targetDel.id,
+        saleId: targetOrder.saleId || existingSale?.id || null,
+        saleNumber: targetOrder.saleNumber || existingSale?.saleNumber || null,
+        paymentHistory: workingPayments,
+        amountPaidMinor: workingPaid,
+        deliveryCompletedAt: targetDel.completedAt || targetDel.handoverConfirmedAt || Date.now(),
+      };
+
+      // Explicit Step 2–4: Verify successful handover, persist order as fulfilled, and confirm commitment
+      // before converting to a sale (unless already converted to `existingSale`).
+      if (!existingSale) {
+        try {
+          const { order: fulfilledOrder, changed } = fulfilOrderBeforeSaleConversion({
+            order: orderForConversion,
+            delivery: targetDel,
+            actorUid: actor.uid,
+            actorName: actor.name,
+          });
+          if (changed || totalCustomerBalanceDelta !== 0) {
+            await localDb.putOrder(fulfilledOrder);
+          }
+          const verifiedOrder = await localDb.getOrder(fulfilledOrder.id);
+          if (!verifiedOrder || verifiedOrder.status !== 'fulfilled') {
+            throw new Error(
+              `Order ${targetOrder.orderNumber} could not be persisted as fulfilled before sale conversion.`
+            );
+          }
+          orderForConversion = verifiedOrder;
+        } catch (fulfilErr) {
+          const msg = fulfilErr instanceof Error ? fulfilErr.message : String(fulfilErr);
+          await persistReconciliationError(msg);
+          throw fulfilErr;
+        }
+      }
+
       const conversion = buildConvertedSaleFromOrder({
-        order: {
-          ...targetOrder,
-          deliveryRequired: true,
-          deliveryId: targetOrder.deliveryId || targetDel.id,
-          saleId: targetOrder.saleId || existingSale?.id || null,
-          saleNumber: targetOrder.saleNumber || existingSale?.saleNumber || null,
-          paymentHistory: workingPayments,
-          amountPaidMinor: workingPaid,
-          deliveryCompletedAt: targetDel.completedAt || Date.now(),
-        },
+        order: orderForConversion,
         existingSale,
         delivery: targetDel,
         actorUid: actor.uid,
@@ -3378,7 +3447,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         products,
         existingMovements: inventoryMovements,
         deductInventory: options?.deductInventory,
-        markFulfilledNow: targetDel.status === 'completed',
+        markFulfilledNow: false,
       });
 
       const finalDelivery: Delivery = {
