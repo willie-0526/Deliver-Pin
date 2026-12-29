@@ -86,3 +86,27 @@ export function isQuotaExceededError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   return msg.toLowerCase().includes('quota exceeded') || msg.includes('resource-exhausted');
 }
+
+export function isOfflineOrNetworkError(error: unknown): boolean {
+  const code =
+    error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code.toLowerCase()
+      : '';
+  if (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'auth/network-request-failed'
+  ) {
+    return true;
+  }
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    msg.includes('the client is offline') ||
+    msg.includes('could not reach cloud firestore backend') ||
+    msg.includes('auth/network-request-failed') ||
+    msg.includes('network-request-failed') ||
+    msg.includes('fetching auth token failed') ||
+    msg.includes('client is offline or unreachable') ||
+    msg.includes('unavailable:')
+  );
+}

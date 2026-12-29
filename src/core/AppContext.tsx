@@ -1058,7 +1058,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         clearBusinessUiState();
         await refreshLocalRecords('local').catch(() => undefined);
-        setBootError(err instanceof Error ? err.message : 'Unable to verify account status.');
+        setBootError(
+          code === 'unavailable'
+            ? 'You appear to be offline. Connect to the internet to verify your account.'
+            : err instanceof Error
+              ? err.message
+              : 'Unable to verify account status.'
+        );
         setBootState('unauthenticated');
         bootCompleteRef.current = true;
       }

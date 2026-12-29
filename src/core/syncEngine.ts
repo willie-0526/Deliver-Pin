@@ -10,7 +10,14 @@
  */
 
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, type DocumentData } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, isQuotaExceededError, OperationType } from './firebase';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  isOfflineOrNetworkError,
+  isQuotaExceededError,
+  OperationType,
+} from './firebase';
 import { localDb } from './localDb';
 import {
   buildPendingOrderKeySet,
@@ -86,6 +93,7 @@ export function computeRetryDelayMs(attempts: number, kind: 'transient' | 'permi
 }
 
 export function getFirestoreErrorCode(err: unknown): string {
+  if (isOfflineOrNetworkError(err)) return 'unavailable';
   if (err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
     return (err as { code: string }).code.toLowerCase();
   }

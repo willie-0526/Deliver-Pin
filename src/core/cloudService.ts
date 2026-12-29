@@ -17,7 +17,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, handleFirestoreError, isOfflineOrNetworkError, OperationType } from './firebase';
 import {
   DEFAULT_STAFF_PERMISSIONS,
   normalizeStaffPermissions,
@@ -126,6 +126,9 @@ export async function upsertUserProfile(user: {
     createdAt: now,
     updatedAt: now,
   };
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return profile;
+  }
   try {
     const ref = doc(db, 'users', user.uid);
     const snap = await getDoc(ref);
@@ -159,6 +162,10 @@ export async function upsertUserProfile(user: {
       return profile;
     }
   } catch (error) {
+    if (isOfflineOrNetworkError(error)) {
+      console.warn('User profile update deferred while offline:', path);
+      return profile;
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
     return profile;
   }
@@ -177,6 +184,10 @@ export async function fetchUserMemberships(uid: string): Promise<BusinessMembers
       };
     });
   } catch (error) {
+    if (isOfflineOrNetworkError(error)) {
+      console.warn('Membership verification deferred while offline.');
+      throw new Error('unavailable: Unable to reach DeliverPin cloud while offline.');
+    }
     handleFirestoreError(error, OperationType.LIST, path, false);
     return [];
   }
@@ -199,6 +210,10 @@ export async function fetchPendingInvitationsForEmail(email: string): Promise<Bu
       .map((d) => d.data() as BusinessInvitation)
       .filter((inv) => inv.expiresAt > now);
   } catch (error) {
+    if (isOfflineOrNetworkError(error)) {
+      console.warn('Invitation check deferred while offline.');
+      return [];
+    }
     handleFirestoreError(error, OperationType.LIST, path, false);
     return [];
   }
@@ -210,6 +225,10 @@ export async function fetchBusiness(businessId: string): Promise<Business | null
     const snap = await getDoc(doc(db, 'businesses', businessId));
     return snap.exists() ? (snap.data() as Business) : null;
   } catch (error) {
+    if (isOfflineOrNetworkError(error)) {
+      console.warn('Business metadata fetch deferred while offline:', path);
+      return null;
+    }
     handleFirestoreError(error, OperationType.GET, path, false);
     return null;
   }
