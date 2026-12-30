@@ -486,6 +486,8 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
         setError('Add at least one payment entry or choose Prepaid / Pay Later.');
         return;
       }
+      const seenRefs = new Set<string>();
+      const seenNoRefMethods = new Set<string>();
       for (const row of paymentRows) {
         if (isExternalRider && row.method === 'cash') {
           setError('External riders cannot collect cash. Use M-Pesa Till/Paybill or Bank Transfer.');
@@ -496,15 +498,30 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
           setError('Every payment line must have an amount greater than 0.');
           return;
         }
-        if ((row.method === 'mpesa' || row.method === 'bank_transfer') && !row.reference.trim()) {
+        const normalizedRef = row.reference.trim().toUpperCase();
+        if ((row.method === 'mpesa' || row.method === 'bank_transfer') && !normalizedRef) {
           setError('Enter the transaction reference code for every M-Pesa or bank payment.');
           return;
+        }
+        if (normalizedRef) {
+          const refKey = `${row.method}:${normalizedRef}`;
+          if (seenRefs.has(refKey)) {
+            setError(`Duplicate payment reference "${normalizedRef}". Remove or update the duplicate entry.`);
+            return;
+          }
+          seenRefs.add(refKey);
+        } else {
+          if (seenNoRefMethods.has(row.method)) {
+            setError(`Duplicate ${row.method.toUpperCase()} entry detected. Combine into a single line or remove the duplicate.`);
+            return;
+          }
+          seenNoRefMethods.add(row.method);
         }
         validatedRows.push({
           id: row.id,
           method: row.method,
           amountMinor: amt,
-          reference: row.reference.trim().toUpperCase() || undefined,
+          reference: normalizedRef || undefined,
         });
       }
       const totalAmt = validatedRows.reduce((sum, r) => sum + r.amountMinor, 0);
@@ -963,13 +980,13 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                       className="text-xs font-bold text-[#0F766E] inline-flex items-center gap-1"
                     >
                       <Plus className="w-3.5 h-3.5" />
-                      Add entry
+                      Split Payment
                     </button>
                   </div>
 
                   {collectionOutcome === 'paid_direct_to_business' && paymentRows.length === 0 && (
                     <p className="text-[0.6875rem] text-slate-600">
-                      Tap <strong>Add entry</strong> to log the customer&apos;s M-Pesa confirmation code, or leave blank if awaiting business verification.
+                      Tap <strong>Split Payment</strong> to log the customer&apos;s M-Pesa confirmation code, or leave blank if awaiting business verification.
                     </p>
                   )}
 
@@ -1018,15 +1035,33 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                           className="w-full min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-mono text-[#0A1C3F]"
                         />
                       )}
+                      <div className="flex items-center justify-between text-[0.6875rem] text-slate-600">
+                        <span>
+                          Status:{' '}
+                          <strong className={row.method === 'mpesa' || row.method === 'bank_transfer' ? 'text-amber-700' : 'text-slate-700'}>
+                            {row.method === 'mpesa' || row.method === 'bank_transfer'
+                              ? 'Awaiting verification'
+                              : 'Recorded (Cash)'}
+                          </strong>
+                        </span>
+                      </div>
                     </div>
                   ))}
 
                   {parsedPaymentMinorTotal > 0 && (
-                    <p className="text-xs font-semibold text-[#0A1C3F] text-right tabular-nums">
+                    <p
+                      className={`text-xs font-semibold text-right tabular-nums ${
+                        balanceDueMinor > 0 && parsedPaymentMinorTotal > balanceDueMinor
+                          ? 'text-red-700'
+                          : 'text-[#0A1C3F]'
+                      }`}
+                    >
                       Entered: {formatMoney(parsedPaymentMinorTotal)}
-                      {balanceDueMinor > parsedPaymentMinorTotal
-                        ? ` · Remaining balance: ${formatMoney(balanceDueMinor - parsedPaymentMinorTotal)}`
-                        : ''}
+                      {balanceDueMinor > 0 && parsedPaymentMinorTotal > balanceDueMinor
+                        ? ` · Exceeds balance by ${formatMoney(parsedPaymentMinorTotal - balanceDueMinor)}`
+                        : balanceDueMinor >= parsedPaymentMinorTotal
+                          ? ` · Remaining balance: ${formatMoney(balanceDueMinor - parsedPaymentMinorTotal)}`
+                          : ''}
                     </p>
                   )}
 

@@ -23,8 +23,11 @@ import { WorkspaceSwitcher } from './components/WorkspaceSwitcher';
 import { AppProvider, useApp, type PrimaryTab } from './core/AppContext';
 import { appNavigationManager } from './core/navigation/hierarchicalNavigation';
 import type { Customer, InvitationPreview } from './core/types';
+import { CustomersView } from './modules/business/CustomersView';
+import { DeliveriesAndRouteView } from './modules/business/DeliveriesAndRouteView';
 import { HomePinHereView } from './modules/business/HomePinHereView';
 import { PinHereModal } from './modules/business/PinHereModal';
+import { SalesOrdersView } from './modules/business/SalesOrdersView';
 import { extractInviteTokenFromLocation, getPendingInviteToken, isValidInviteTokenFormat, savePendingInviteToken } from './core/invitations';
 import {
   consumePendingNotificationPayload,
@@ -59,15 +62,6 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
 
 const AccountControlCentre = lazyWithRetry(() =>
   import('./modules/business/AccountControlCentre').then((m) => ({ default: m.AccountControlCentre }))
-);
-const CustomersView = lazyWithRetry(() =>
-  import('./modules/business/CustomersView').then((m) => ({ default: m.CustomersView }))
-);
-const DeliveriesAndRouteView = lazyWithRetry(() =>
-  import('./modules/business/DeliveriesAndRouteView').then((m) => ({ default: m.DeliveriesAndRouteView }))
-);
-const SalesOrdersView = lazyWithRetry(() =>
-  import('./modules/business/SalesOrdersView').then((m) => ({ default: m.SalesOrdersView }))
 );
 
 interface SectionChunkErrorBoundaryProps {

@@ -494,11 +494,9 @@ export function showLocalArrivalNotification(input: LocalArrivalAlertInput): {
   }
 
   const title = `Arriving at ${input.deliveryNumber}`;
-  const body = sanitizeLockScreenText(
-    `You are within ${Math.max(1, Math.round(input.distanceMeters))} m of your delivery stop. Tap to confirm arrival and handover.`
-  );
+  const body = sanitizeLockScreenText('You have arrived. Tap to confirm arrival.');
   const publicTitle = 'DeliverPin Arrival Alert';
-  const publicBody = 'You are near your delivery destination. Open DeliverPin to confirm.';
+  const publicBody = 'You have arrived. Tap to confirm arrival.';
 
   const payload: NotificationDeepLinkPayload = {
     dedupeKey,

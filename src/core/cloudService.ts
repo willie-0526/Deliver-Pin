@@ -1131,11 +1131,65 @@ export function isRiderEligible(
   return { eligible: true };
 }
 
+/**
+ * Central linked-order integrity guard executed before writing or transitioning a linked
+ * delivery in Firestore. Never fabricates a replacement order; if the order is missing
+ * remotely, restores only a strictly validated local Order belonging to the same business,
+ * customer, order ID, and delivery ID.
+ */
+export async function ensureLinkedOrderExistsInFirestore(
+  delivery: Delivery,
+  localOrderCandidate?: Order | null
+): Promise<{ ok: true; recovered: boolean }> {
+  if (!delivery.orderId) {
+    return { ok: true, recovered: false };
+  }
+  if (!navigator.onLine) {
+    return { ok: true, recovered: false };
+  }
+  const orderRef = doc(db, `businesses/${delivery.businessId}/orders`, delivery.orderId);
+  const snap = await getDoc(orderRef);
+  if (snap.exists()) {
+    return { ok: true, recovered: false };
+  }
+  if (localOrderCandidate) {
+    const validation = validateOrderMatchesDelivery({
+      order: localOrderCandidate,
+      delivery,
+      businessId: delivery.businessId,
+    });
+    if (!validation.ok) {
+      throw new Error(validation.message);
+    }
+    const restoredOrder: Order = {
+      ...localOrderCandidate,
+      deliveryRequired: true,
+      deliveryId: localOrderCandidate.deliveryId || delivery.id,
+      updatedAt: localOrderCandidate.updatedAt || Date.now(),
+      version: Math.max(1, localOrderCandidate.version || 1),
+    };
+    await setDoc(
+      orderRef,
+      {
+        ...(sanitizeFirestoreData(restoredOrder) as unknown as Record<string, unknown>),
+        serverSyncedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return { ok: true, recovered: true };
+  }
+  throw new Error(buildUnrecoverableOrderErrorMessage(delivery.orderId, delivery.deliveryNumber));
+}
+
 export async function assignDeliveryOwnerSelf(
   delivery: Delivery,
-  owner: { uid: string; name: string }
+  owner: { uid: string; name: string },
+  localOrderCandidate?: Order | null
 ): Promise<Delivery> {
   assertValidDeliveryTransition(delivery, 'accepted');
+  if (navigator.onLine && delivery.orderId) {
+    await ensureLinkedOrderExistsInFirestore(delivery, localOrderCandidate);
+  }
   const now = Date.now();
   const prevAssignee = getRevokedAssigneeOnReassign(delivery, owner.uid);
   const updated: Delivery = {
@@ -1148,6 +1202,8 @@ export async function assignDeliveryOwnerSelf(
     assignedToRole: 'owner',
     externalRiderUid: null,
     externalOfferId: null,
+    acceptanceDeadlineAt: null,
+    acceptanceDeadlineSeconds: null,
     requiresAdvancePayment: false,
     dispatchBlockedReason: null,
     activeDispatchId: null,
@@ -1233,10 +1289,21 @@ export async function assignDeliverySpecificRider(
   delivery: Delivery,
   rider: { uid: string; name: string },
   actor: { uid: string; name: string },
-  isReassign = false
+  isReassign = false,
+  options?: { expirySeconds?: number; localOrderCandidate?: Order | null }
 ): Promise<Delivery> {
   assertValidDeliveryTransition(delivery, 'assigned');
+  if (navigator.onLine && delivery.orderId) {
+    await ensureLinkedOrderExistsInFirestore(delivery, options?.localOrderCandidate);
+  }
   const now = Date.now();
+  const expirySeconds = options?.expirySeconds
+    ? Math.max(
+        LIMITS.DISPATCH_EXPIRY_MIN,
+        Math.min(LIMITS.DISPATCH_EXPIRY_MAX, Math.round(options.expirySeconds))
+      )
+    : 120;
+  const acceptanceDeadlineAt = now + expirySeconds * 1000;
   const prevAssignee = getRevokedAssigneeOnReassign(delivery, rider.uid);
   const deliveryRef = doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id);
   const memberRef = doc(db, `businesses/${delivery.businessId}/members`, rider.uid);
@@ -1294,6 +1361,8 @@ export async function assignDeliverySpecificRider(
         requiresAdvancePayment: false,
         dispatchBlockedReason: null,
         activeDispatchId: null,
+        acceptanceDeadlineSeconds: expirySeconds,
+        acceptanceDeadlineAt,
         acceptedAt: null,
         startedAt: null,
         updatedAt: now,
@@ -1314,12 +1383,16 @@ export async function assignDeliverySpecificRider(
         actorName: actor.name,
         assigneeUid: rider.uid,
         assigneeName: rider.name,
+        deadlineAt: acceptanceDeadlineAt,
         reason: isReassign || Boolean(prevAssignee)
-          ? 'Reassigned to internal business member. Previous assignee access revoked.'
-          : 'Assigned to internal business member. Acceptance required.',
+          ? `Reassigned to ${rider.name}. Respond within ${expirySeconds}s. Previous assignee access revoked.`
+          : `Assigned to ${rider.name}. Acceptance required within ${expirySeconds}s.`,
         timestamp: now,
       };
-      tx.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
+      tx.set(
+        doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id),
+        sanitizeFirestoreData(history)
+      );
 
       const notif: OperationalNotification = {
         id: generateId('ntf'),
@@ -1327,7 +1400,7 @@ export async function assignDeliverySpecificRider(
         targetUid: rider.uid,
         type: isReassign || Boolean(prevAssignee) ? 'delivery_reassigned' : 'delivery_assigned',
         title: `Delivery ${delivery.deliveryNumber} assigned`,
-        body: `Open DeliverPin to review and accept delivery ${delivery.deliveryNumber}.`,
+        body: `Accept within ${expirySeconds}s to start delivery ${delivery.deliveryNumber}.`,
         deliveryId: delivery.id,
         read: false,
         createdAt: now,
@@ -1342,7 +1415,7 @@ export async function assignDeliverySpecificRider(
       actorUid: actor.uid,
       type: isReassign || Boolean(prevAssignee) ? 'delivery_reassigned' : 'delivery_assigned',
       title: `Delivery ${delivery.deliveryNumber} assigned`,
-      body: `Please review and accept ${delivery.deliveryNumber}.`,
+      body: `Please review and accept ${delivery.deliveryNumber} within ${expirySeconds}s.`,
       assignedToUid: rider.uid,
       previousAssignedToUid: prevAssignee,
       targetUids: [rider.uid],
@@ -1360,10 +1433,14 @@ export async function broadcastAutomaticDispatch(
   delivery: Delivery,
   eligibleRiders: BusinessMembership[],
   expirySeconds: number,
-  actor: { uid: string; name: string }
+  actor: { uid: string; name: string },
+  localOrderCandidate?: Order | null
 ): Promise<{ dispatch: DeliveryDispatch; delivery: Delivery }> {
   if (eligibleRiders.length === 0) {
     throw new Error('No eligible riders are currently Available with recent presence.');
+  }
+  if (navigator.onLine && delivery.orderId) {
+    await ensureLinkedOrderExistsInFirestore(delivery, localOrderCandidate);
   }
   const now = Date.now();
   const clampedExpiry = Math.max(
@@ -1371,6 +1448,7 @@ export async function broadcastAutomaticDispatch(
     Math.min(LIMITS.DISPATCH_EXPIRY_MAX, Math.round(expirySeconds))
   );
   const dispatchId = generateId('dsp');
+  const expiresAt = now + clampedExpiry * 1000;
   const destinationLabel =
     delivery.destinationSnapshot?.neighbourhood ||
     delivery.destinationSnapshot?.address ||
@@ -1388,7 +1466,7 @@ export async function broadcastAutomaticDispatch(
     createdByName: actor.name,
     expirySeconds: clampedExpiry,
     createdAt: now,
-    expiresAt: now + clampedExpiry * 1000,
+    expiresAt,
     status: 'open',
     winnerUid: null,
     winnerName: null,
@@ -1405,6 +1483,8 @@ export async function broadcastAutomaticDispatch(
     assignedToName: null,
     assignedToRole: null,
     activeDispatchId: dispatchId,
+    acceptanceDeadlineSeconds: clampedExpiry,
+    acceptanceDeadlineAt: expiresAt,
     updatedAt: now,
     version: (delivery.version || 1) + 1,
   };
@@ -1429,6 +1509,25 @@ export async function broadcastAutomaticDispatch(
       doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id),
       sanitizeFirestoreData(updatedDelivery),
       { merge: true }
+    );
+
+    const history: DeliveryAssignmentHistory = {
+      id: generateId('ah'),
+      businessId: delivery.businessId,
+      deliveryId: delivery.id,
+      action: 'offered',
+      mode: 'auto_broadcast',
+      actorUid: actor.uid,
+      actorName: actor.name,
+      assigneeUid: null,
+      assigneeName: `${eligibleRiders.length} rider(s)`,
+      deadlineAt: expiresAt,
+      reason: `Broadcast offer sent to ${eligibleRiders.length} eligible rider(s). Expires in ${clampedExpiry}s.`,
+      timestamp: now,
+    };
+    batch.set(
+      doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id),
+      sanitizeFirestoreData(history)
     );
 
     const audit: DispatchAuditEvent = {
@@ -1460,6 +1559,19 @@ export async function broadcastAutomaticDispatch(
       batch.set(doc(db, `businesses/${delivery.businessId}/notifications`, notif.id), notif);
     }
     await batch.commit();
+
+    void emitBusinessNotificationEvent({
+      businessId: delivery.businessId,
+      actorUid: actor.uid,
+      type: 'delivery_request',
+      title: `New delivery request (${delivery.deliveryNumber})`,
+      body: `Tap to accept before the deadline expires.`,
+      targetUids: eligibleRiders.map((r) => r.uid),
+      deliveryId: delivery.id,
+      dispatchId,
+      entityRef: delivery.deliveryNumber,
+    });
+
     return { dispatch, delivery: updatedDelivery };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `businesses/${delivery.businessId}/dispatches/${dispatchId}`);
@@ -1628,6 +1740,7 @@ export async function declineDispatchAtomic(
 ): Promise<void> {
   const dispatchRef = doc(db, `businesses/${businessId}/dispatches`, dispatchId);
   try {
+    let allDeclinedInfo: { deliveryId: string; deliveryNumber: string } | null = null;
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(dispatchRef);
       if (!snap.exists()) return;
@@ -1657,7 +1770,7 @@ export async function declineDispatchAtomic(
         reason: 'Rider declined broadcast request.',
         timestamp: now,
       };
-      tx.set(doc(db, `businesses/${businessId}/assignmentHistory`, history.id), history);
+      tx.set(doc(db, `businesses/${businessId}/assignmentHistory`, history.id), sanitizeFirestoreData(history));
 
       if (allDeclined) {
         tx.update(doc(db, `businesses/${businessId}/deliveries`, dsp.deliveryId), {
@@ -1678,8 +1791,22 @@ export async function declineDispatchAtomic(
           createdAt: now,
         };
         tx.set(doc(db, `businesses/${businessId}/notifications`, notif.id), notif);
+        allDeclinedInfo = { deliveryId: dsp.deliveryId, deliveryNumber: dsp.deliveryNumber };
       }
     });
+    if (allDeclinedInfo) {
+      const info = allDeclinedInfo as { deliveryId: string; deliveryNumber: string };
+      void emitBusinessNotificationEvent({
+        businessId,
+        actorUid: rider.uid,
+        type: 'all_declined',
+        title: `All riders declined ${info.deliveryNumber}`,
+        body: `Open DeliverPin to reassign ${info.deliveryNumber}.`,
+        deliveryId: info.deliveryId,
+        dispatchId,
+        entityRef: info.deliveryNumber,
+      });
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `businesses/${businessId}/dispatches/${dispatchId}`);
   }
@@ -1688,6 +1815,7 @@ export async function declineDispatchAtomic(
 export async function expireDispatchIfOpen(businessId: string, dispatchId: string): Promise<void> {
   const dispatchRef = doc(db, `businesses/${businessId}/dispatches`, dispatchId);
   try {
+    let expiredInfo: { deliveryId: string; deliveryNumber: string; createdByUid: string } | null = null;
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(dispatchRef);
       if (!snap.exists()) return;
@@ -1700,6 +1828,24 @@ export async function expireDispatchIfOpen(businessId: string, dispatchId: strin
         activeDispatchId: null,
         updatedAt: now,
       });
+      const history: DeliveryAssignmentHistory = {
+        id: generateId('ah'),
+        businessId,
+        deliveryId: dsp.deliveryId,
+        action: 'expired',
+        mode: 'auto_broadcast',
+        actorUid: dsp.createdByUid,
+        actorName: dsp.createdByName || 'System',
+        assigneeUid: null,
+        assigneeName: null,
+        deadlineAt: dsp.expiresAt,
+        reason: `Broadcast dispatch expired after ${dsp.expirySeconds}s with no rider acceptance.`,
+        timestamp: now,
+      };
+      tx.set(
+        doc(db, `businesses/${businessId}/assignmentHistory`, history.id),
+        sanitizeFirestoreData(history)
+      );
       const notif: OperationalNotification = {
         id: generateId('ntf'),
         businessId,
@@ -1713,7 +1859,25 @@ export async function expireDispatchIfOpen(businessId: string, dispatchId: strin
         createdAt: now,
       };
       tx.set(doc(db, `businesses/${businessId}/notifications`, notif.id), notif);
+      expiredInfo = {
+        deliveryId: dsp.deliveryId,
+        deliveryNumber: dsp.deliveryNumber,
+        createdByUid: dsp.createdByUid,
+      };
     });
+    if (expiredInfo) {
+      const info = expiredInfo as { deliveryId: string; deliveryNumber: string; createdByUid: string };
+      void emitBusinessNotificationEvent({
+        businessId,
+        actorUid: info.createdByUid,
+        type: 'dispatch_expired',
+        title: `Dispatch expired for ${info.deliveryNumber}`,
+        body: `No rider accepted in time. Open DeliverPin to reassign.`,
+        deliveryId: info.deliveryId,
+        dispatchId,
+        entityRef: info.deliveryNumber,
+      });
+    }
   } catch {
     // Non-fatal; may race with another client expiring/accepting
   }
@@ -1806,6 +1970,36 @@ export async function updateRiderDeliveryProgress(
   }
   if (!delivery.assignedToUid && nextStatus !== 'cancelled') {
     throw new Error(`Delivery ${delivery.deliveryNumber} must be assigned before updating status.`);
+  }
+  if (nextStatus !== 'cancelled' && delivery.orderId) {
+    await ensureLinkedOrderExistsInFirestore(delivery);
+  }
+  // Authoritative acceptance deadline check against server-persisted delivery record
+  if (nextStatus === 'accepted') {
+    const delRef = doc(db, `businesses/${delivery.businessId}/deliveries`, delivery.id);
+    const liveSnap = await getDoc(delRef);
+    const live = liveSnap.exists() ? (liveSnap.data() as Delivery) : delivery;
+    if (live.assignedToUid && live.assignedToUid !== actor.uid) {
+      throw new Error(`Delivery ${delivery.deliveryNumber} has already been reassigned.`);
+    }
+    if (live.acceptanceDeadlineAt && Date.now() > live.acceptanceDeadlineAt) {
+      // Mark expired/unassigned cleanly so owner is returned to reassignment
+      await updateDoc(delRef, {
+        status: 'expired',
+        assignedToUid: null,
+        assignedToName: null,
+        assignedToRole: null,
+        updatedAt: Date.now(),
+      });
+      if (live.assignedToRole === 'rider' && live.assignedToUid) {
+        await setDoc(
+          doc(db, `businesses/${delivery.businessId}/riderAvailability`, live.assignedToUid),
+          { activeDeliveryId: null, state: 'available', updatedAt: Date.now() },
+          { merge: true }
+        );
+      }
+      throw new Error('Acceptance deadline expired. Returned to owner for reassignment.');
+    }
   }
   // Prevent duplicate start events if delivery is already in_progress
   if (nextStatus === 'in_progress' && delivery.status === 'in_progress' && delivery.startedAt) {
@@ -2330,6 +2524,9 @@ export async function createExternalDeliveryOffer(input: {
     throw new Error('Only verified independent riders can receive external delivery offers.');
   }
   assertValidDeliveryTransition(input.delivery, 'offered');
+  if (navigator.onLine && input.delivery.orderId) {
+    await ensureLinkedOrderExistsInFirestore(input.delivery);
+  }
   const now = Date.now();
   const prevAssignee = getRevokedAssigneeOnReassign(input.delivery, input.rider.uid);
   const offer = buildExternalDeliveryOffer({
@@ -2518,6 +2715,20 @@ export async function fetchDeliveryCollectionsForBusiness(
 ): Promise<DeliveryCollectionRecord[]> {
   const snap = await getDocs(collection(db, `businesses/${businessId}/deliveryCollections`));
   return snap.docs.map((d) => d.data() as DeliveryCollectionRecord);
+}
+
+export async function fetchDeliveryAssignmentHistory(
+  businessId: string,
+  deliveryId: string
+): Promise<DeliveryAssignmentHistory[]> {
+  const q = query(
+    collection(db, `businesses/${businessId}/assignmentHistory`),
+    where('deliveryId', '==', deliveryId)
+  );
+  const snap = await getDocs(q);
+  return snap.docs
+    .map((d) => d.data() as DeliveryAssignmentHistory)
+    .sort((a, b) => a.timestamp - b.timestamp);
 }
 
 /**

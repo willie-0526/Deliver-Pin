@@ -730,6 +730,11 @@ service cloud.firestore {
                     incoming().status != 'in_progress'
                     || existing().get('riderRelation', 'internal_member') != 'external_rider'
                     || existing().get('advancePaymentVerified', false) == true
+                  )
+                  && (
+                    incoming().status != 'accepted'
+                    || existing().get('acceptanceDeadlineAt', null) == null
+                    || request.time.toMillis() <= existing().acceptanceDeadlineAt
                   ))
                 || (existing().assignedToUid == request.auth.uid
                   && existing().status in ['assigned', 'accepted', 'offered', 'pending_acceptance']
@@ -771,6 +776,10 @@ service cloud.firestore {
           && isValidId(incoming().deliveryId)
           && exists(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(incoming().deliveryId))
           && get(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(incoming().deliveryId)).data.assignedToUid == request.auth.uid
+          && (
+            incoming().method != 'cash'
+            || get(/databases/$(database)/documents/businesses/$(businessId)/deliveries/$(incoming().deliveryId)).data.get('riderRelation', 'internal_member') != 'external_rider'
+          )
           && incoming().recordedAt is number
           && (!('reference' in incoming()) || incoming().reference == null || isBoundedStr(incoming().reference, 80))
           && (!('notes' in incoming()) || incoming().notes == null || isBoundedStr(incoming().notes, 500))
@@ -988,7 +997,10 @@ service cloud.firestore {
             existing().externalRiderUid == request.auth.uid
             && existing().status == 'offered'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'respondedAt', 'updatedAt'])
-            && incoming().status in ['accepted', 'declined', 'expired']
+            && (
+              (incoming().status == 'accepted' && request.time.toMillis() <= existing().expiresAt)
+              || incoming().status in ['declined', 'expired']
+            )
           )
         );
       allow delete: if false;

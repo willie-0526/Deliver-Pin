@@ -66,7 +66,7 @@ export type WizardScreen = 1 | 2 | 3 | 4 | 5;
 const SCREEN_TITLES: Record<WizardScreen, { title: string; subtitle: string }> = {
   1: { title: 'Select Customer', subtitle: 'Step 1 of 5 · Choose or add the recipient' },
   2: { title: 'Create Order', subtitle: 'Step 2 of 5 · Items, payment & delivery notes' },
-  3: { title: 'Assign Delivery', subtitle: 'Step 3 of 5 · Choose who will deliver' },
+  3: { title: "Who's delivering?", subtitle: 'Step 3 of 5 · Choose Me, My Rider, or DeliverPin Rider' },
   4: { title: 'Payment Check', subtitle: 'Step 4 of 5 · Verify payment before dispatch' },
   5: { title: 'Delivery Progress', subtitle: 'Step 5 of 5 · Track status & completion' },
 };
@@ -445,7 +445,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
       if (relationChoice === 'owner_self') {
         const updated =
           workspaceId !== 'local' && isOnline
-            ? await assignDeliveryOwnerSelf(activeDelivery, actor)
+            ? await assignDeliveryOwnerSelf(activeDelivery, actor, activeOrder)
             : {
                 ...activeDelivery,
                 status: 'accepted' as const,
@@ -477,7 +477,9 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
             ? await assignDeliverySpecificRider(
                 activeDelivery,
                 { uid: selectedInternalMember.uid, name: selectedInternalMember.displayName },
-                actor
+                actor,
+                false,
+                { expirySeconds: activeBusiness?.dispatchExpirySeconds || 120, localOrderCandidate: activeOrder }
               )
             : {
                 ...activeDelivery,
@@ -953,9 +955,9 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
                   >
                     <User className="w-5 h-5 text-[#FF6B00] shrink-0 mt-0.5" />
                     <div>
-                      <p className="text-sm font-bold text-[#0A1C3F]">I will deliver</p>
+                      <p className="text-sm font-bold text-[#0A1C3F]">Me</p>
                       <p className="text-xs text-slate-600">
-                        Assign to yourself using your normal business payment rules.
+                        Deliver personally. Start right away or reassign later.
                       </p>
                     </div>
                   </button>
@@ -971,9 +973,9 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
                   >
                     <Users className="w-5 h-5 text-[#0F766E] shrink-0 mt-0.5" />
                     <div>
-                      <p className="text-sm font-bold text-[#0A1C3F]">My staff or riders</p>
+                      <p className="text-sm font-bold text-[#0A1C3F]">My Rider</p>
                       <p className="text-xs text-slate-600">
-                        Assign to an active team member. Requires their acceptance; cash collections require reconciliation.
+                        Select one rider from your business. Requires acceptance before deadline.
                       </p>
                     </div>
                   </button>
@@ -989,7 +991,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
                   >
                     <Truck className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
                     <div>
-                      <p className="text-sm font-bold text-[#0A1C3F]">External rider</p>
+                      <p className="text-sm font-bold text-[#0A1C3F]">DeliverPin Rider</p>
                       <p className="text-xs text-slate-600">
                         Independent DeliverPin rider. Advance payment to your Till/Paybill is required before dispatch.
                       </p>
@@ -1044,7 +1046,7 @@ export const GuidedOrderDeliveryWizard: React.FC<GuidedOrderDeliveryWizardProps>
                       <p className="text-xs text-slate-600">Checking available verified riders...</p>
                     ) : externalRiders.length === 0 ? (
                       <p className="text-xs text-slate-700 bg-white/80 p-3 rounded-xl border border-slate-200">
-                        No verified independent riders are currently available. Choose <strong>I will deliver</strong> or <strong>My staff or riders</strong>.
+                        No verified independent riders are currently available. Choose <strong>Me</strong> or <strong>My Rider</strong>.
                       </p>
                     ) : (
                       <>

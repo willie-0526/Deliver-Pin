@@ -49,6 +49,11 @@ import type {
   SaleLineItem,
 } from '../../core/types';
 import { clampString, generateId, generateSequenceNumber, LIMITS } from '../../core/validation';
+import {
+  classifySubmittedPayment,
+  getDeterministicPaymentRecordId,
+} from '../../core/deliveryWorkflow';
+import { WhosDeliveringModal } from '../deliveries/WhosDeliveringModal';
 import { ExpensesView } from './ExpensesView';
 import { FinancialRecordsView } from './FinancialRecordsView';
 import { FinancialReportsView } from './FinancialReportsView';
@@ -112,6 +117,11 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     recordOrderPayment,
     recordSalePayment,
     adjustSaleHistoricalCost,
+    teamMembers,
+    riderAvailabilities,
+    isOnline,
+    persistDeliveryLocally,
+    saveDelivery,
     cancelOrder,
   } = useApp();
 
@@ -200,6 +210,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
   >(null);
   const [actionMessage, setActionMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [convertingOrderId, setConvertingOrderId] = useState<string | null>(null);
+  const [assignAfterOrder, setAssignAfterOrder] = useState<{ order: Order; delivery: Delivery } | null>(null);
 
   // Track exact per-sale local sync state honestly
   useEffect(() => {
@@ -913,13 +924,13 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
           onClearInitialCustomer?.();
         }}
         onSave={async (order, balanceDeltaMinor, delivery) => {
+          const isNewOrder = !editingOrder;
           const orderPayload = { ...order, businessId: workspaceId, createdBy: user?.uid || 'local' };
+          let persistedOrder = orderPayload;
+          let persistedDelivery: Delivery | null = null;
           if (delivery) {
-            await saveOrderWithDelivery(
-              orderPayload,
-              { ...delivery, businessId: workspaceId, createdBy: user?.uid || 'local' },
-              balanceDeltaMinor
-            );
+            persistedDelivery = { ...delivery, businessId: workspaceId, createdBy: user?.uid || 'local' };
+            await saveOrderWithDelivery(orderPayload, persistedDelivery, balanceDeltaMinor);
           } else {
             await saveOrder(orderPayload, balanceDeltaMinor);
           }
@@ -928,8 +939,44 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
           setRepeatSourceOrder(null);
           onClearInitialCustomer?.();
           setSubTab('orders');
+          if (isNewOrder && persistedDelivery) {
+            setAssignAfterOrder({ order: persistedOrder, delivery: persistedDelivery });
+          }
         }}
       />
+
+      {/* Automatic "Who's delivering?" prompt right after persisting a new order with delivery */}
+      {assignAfterOrder && user && (
+        <WhosDeliveringModal
+          open
+          delivery={assignAfterOrder.delivery}
+          order={assignAfterOrder.order}
+          businessExpirySeconds={activeBusiness?.dispatchExpirySeconds || 60}
+          owner={{ uid: user.uid, name: user.displayName || user.email || 'Owner' }}
+          riders={teamMembers.filter(
+            (m) =>
+              m.status === 'active' &&
+              !m.removedAt &&
+              (m.role === 'rider' || (m.role === 'staff' && Boolean(m.hasRiderAccess)))
+          )}
+          riderAvailabilities={riderAvailabilities}
+          isOnline={isOnline}
+          workspaceId={workspaceId}
+          onClose={() => setAssignAfterOrder(null)}
+          onPersistOffline={async (updated) => {
+            await saveDelivery(updated);
+          }}
+          onAssigned={(msg, updatedDelivery) => {
+            if (updatedDelivery && workspaceId !== 'local' && isOnline) {
+              void persistDeliveryLocally(updatedDelivery);
+            }
+            setActionMessage({ kind: 'ok', text: msg });
+          }}
+          onStartDelivery={() => {
+            onNavigateToDeliveries?.();
+          }}
+        />
+      )}
 
       {/* Manual Payment / Refund Recording Modal */}
       {paymentTarget && (
@@ -1755,10 +1802,14 @@ const CreateOrderModal: React.FC<{
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const draftOrderIdRef = React.useRef<string | null>(null);
+  const draftDeliveryIdRef = React.useRef<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
+    draftOrderIdRef.current = editingOrder?.id || null;
+    draftDeliveryIdRef.current = editingOrder?.deliveryId || null;
     if (editingOrder) {
       setCustomerId(editingOrder.customerId);
       setItems(editingOrder.items.map((i) => ({ ...i })));
@@ -1857,17 +1908,24 @@ const CreateOrderModal: React.FC<{
         amountPaidMinor = parsed;
       }
       if (amountPaidMinor > 0) {
+        const ordIdForPay = draftOrderIdRef.current || generateId('ord');
+        if (!draftOrderIdRef.current) {
+          draftOrderIdRef.current = ordIdForPay;
+        }
         paymentHistory = [
-          {
-            id: generateId('pay'),
+          classifySubmittedPayment({
+            id: getDeterministicPaymentRecordId(ordIdForPay, initialMethod, initialRef, amountPaidMinor),
+            businessId: 'local',
+            orderId: ordIdForPay,
             method: initialMethod,
             amountMinor: amountPaidMinor,
             reference: clampString(initialRef, 40) || undefined,
             notes: 'Initial payment recorded with order',
             recordedBy: 'local',
-            recordedAt: now,
-            verificationType: 'manual',
-          },
+            recordedByName: 'Business',
+            source: 'order',
+            paidDirectlyToBusiness: initialMethod === 'mpesa' || initialMethod === 'bank_transfer',
+          }),
         ];
       }
     }
@@ -1879,9 +1937,13 @@ const CreateOrderModal: React.FC<{
           ? 'partial'
           : 'unpaid';
 
-    const orderId = editingOrder?.id || generateId('ord');
+    const orderId = editingOrder?.id || draftOrderIdRef.current || generateId('ord');
+    if (!editingOrder) draftOrderIdRef.current = orderId;
     const createDelivery = deliveryRequired && (!editingOrder || !editingOrder.deliveryId);
-    const deliveryId = editingOrder?.deliveryId || (createDelivery ? generateId('del') : null);
+    const deliveryId =
+      editingOrder?.deliveryId ||
+      (createDelivery ? draftDeliveryIdRef.current || generateId('del') : null);
+    if (createDelivery && deliveryId && !editingOrder) draftDeliveryIdRef.current = deliveryId;
 
     const newBalanceMinor = Math.max(0, totalMinor - amountPaidMinor);
     const oldBalanceMinor = editingOrder

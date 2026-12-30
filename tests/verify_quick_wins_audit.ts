@@ -206,7 +206,8 @@ async function main() {
     const assets: string[] = JSON.parse(assetsMatch[1]);
     assert.ok(assets.some((a) => a.startsWith('/assets/index-') && a.endsWith('.js')));
     assert.ok(assets.some((a) => a.startsWith('/assets/index-') && a.endsWith('.css')));
-    assert.ok(assets.length >= 6, `Expected code-split chunks in BUILD_ASSETS, got ${assets.length}`);
+    assert.ok(assets.some((a) => a.startsWith('/assets/AccountControlCentre-') && a.endsWith('.js')));
+    assert.ok(assets.length >= 3, `Expected precached chunks in BUILD_ASSETS, got ${assets.length}`);
   });
 
   await test('SW: fresh install precaches resiliently and calls skipWaiting()', async () => {

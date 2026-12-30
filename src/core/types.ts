@@ -854,6 +854,8 @@ export interface Delivery {
   paymentVerificationStatus?: PaymentVerificationStatus;
   dispatchBlockedReason?: string | null;
   activeDispatchId: string | null;
+  acceptanceDeadlineSeconds?: number | null;
+  acceptanceDeadlineAt?: number | null;
   scheduledAt: number | null;
   acceptedAt: number | null;
   startedAt: number | null;
@@ -909,6 +911,8 @@ export interface DeliveryAssignmentHistory {
   actorName: string;
   assigneeUid: string | null;
   assigneeName: string | null;
+  deadlineAt?: number | null;
+  attemptNumber?: number | null;
   reason: string;
   timestamp: number;
 }

@@ -17,12 +17,9 @@ import {
   Send,
   SkipForward,
   Truck,
-  UserCheck,
-  UserPlus,
   X,
   XCircle,
 } from 'lucide-react';
-import { GlassSelect } from '../../components/GlassSelect';
 import { MapView, type MapMarkerItem } from '../../components/MapView';
 import { ModalSheet } from '../../components/ModalSheet';
 import { PageLayoutShell } from '../../components/PageLayoutShell';
@@ -31,9 +28,6 @@ import { SendDeliveryDetailsModal } from '../../components/SendDeliveryDetailsMo
 import { useApp } from '../../core/AppContext';
 import { appNavigationManager } from '../../core/navigation/hierarchicalNavigation';
 import {
-  assignDeliveryOwnerSelf,
-  assignDeliverySpecificRider,
-  broadcastAutomaticDispatch,
   cancelDelivery,
   isRiderEligible,
   saveDeliveryGpsArrival,
@@ -59,12 +53,10 @@ import {
 import { findDownloadedRegionForLocation } from '../../core/offlineMaps';
 import { computeRoadRoute, formatDistanceKm, formatDuration } from '../../core/routing';
 import type {
-  BusinessMembership,
   ComputedRouteResult,
   Customer,
   Delivery,
   DeliveryStatus,
-  RiderAvailability,
   RouteStop,
 } from '../../core/types';
 import { clampString, LIMITS } from '../../core/validation';
@@ -75,7 +67,9 @@ import {
   evaluateExternalDispatchGate,
   resolveDeliveryWorkflowStage,
 } from '../../core/deliveryWorkflow';
+import { DeliveryDetailsModal } from '../deliveries/DeliveryDetailsModal';
 import { MandatoryDeliveryExecutionModal } from '../deliveries/MandatoryDeliveryExecutionModal';
+import { WhosDeliveringModal } from '../deliveries/WhosDeliveringModal';
 import { GuidedOrderDeliveryWizard, type WizardScreen } from './GuidedOrderDeliveryWizard';
 
 interface DeliveriesAndRouteViewProps {
@@ -185,6 +179,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     delivery: Delivery | null;
   }>({ open: false, step: 1, delivery: null });
   const [assignTarget, setAssignTarget] = useState<Delivery | null>(null);
+  const [detailsTarget, setDetailsTarget] = useState<Delivery | null>(null);
   const [sendDetailsTarget, setSendDetailsTarget] = useState<Delivery | null>(null);
   const [failTarget, setFailTarget] = useState<Delivery | null>(null);
   const [failReason, setFailReason] = useState('');
@@ -991,15 +986,13 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                         </button>
                       )}
 
-                      {cust && onSelectCustomer && (
-                        <button
-                          type="button"
-                          onClick={() => onSelectCustomer(cust)}
-                          className="ml-auto text-xs font-semibold text-slate-600 hover:text-[#0A1C3F] hover:underline"
-                        >
-                          Details
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setDetailsTarget(d)}
+                        className="ml-auto text-xs font-semibold text-slate-600 hover:text-[#0A1C3F] hover:underline"
+                      >
+                        Details
+                      </button>
                     </div>
                   </div>
                 );
@@ -1224,9 +1217,6 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                     const delivery = stop.deliveryId
                       ? deliveries.find((d) => d.id === stop.deliveryId)
                       : undefined;
-                    const cust = delivery
-                      ? customers.find((c) => c.id === delivery.customerId)
-                      : customers.find((c) => `cust:${c.id}` === stop.id);
 
                     return (
                       <div key={stop.id} className="rounded-[20px] dp-glass-prominent p-3.5 space-y-2">
@@ -1286,10 +1276,10 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                               Cancel
                             </button>
                           )}
-                          {cust && onSelectCustomer && (
+                          {delivery && (
                             <button
                               type="button"
-                              onClick={() => onSelectCustomer(cust)}
+                              onClick={() => setDetailsTarget(delivery)}
                               className="ml-auto text-[0.6875rem] font-semibold text-[#FF6B00] hover:underline"
                             >
                               Details
@@ -1436,27 +1426,60 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
         }}
       />
 
-      {/* Owner 3-Option Assignment Modal */}
-      {assignTarget && user && activeBusiness && (
-        <AssignDeliveryModal
+      {/* Shared "Who's delivering?" 3-Option Assignment Modal */}
+      {assignTarget && user && (
+        <WhosDeliveringModal
+          open
           delivery={assignTarget}
-          businessExpirySeconds={activeBusiness.dispatchExpirySeconds || 60}
+          order={assignTarget.orderId ? orders.find((o) => o.id === assignTarget.orderId) || null : null}
+          businessExpirySeconds={activeBusiness?.dispatchExpirySeconds || 60}
           owner={{ uid: user.uid, name: user.displayName || user.email || 'Owner' }}
           riders={riders}
           riderAvailabilities={riderAvailabilities}
+          isOnline={isOnline}
+          workspaceId={workspaceId}
           onClose={() => setAssignTarget(null)}
-          onDone={(msg, updatedDelivery) => {
-            if (updatedDelivery) {
+          onPersistOffline={async (updated) => {
+            await saveDelivery(updated);
+          }}
+          onAssigned={(msg, updatedDelivery) => {
+            if (updatedDelivery && workspaceId !== 'local' && isOnline) {
               void persistDeliveryLocally(updatedDelivery);
             }
             setStatusMessage(msg);
-            setAssignTarget(null);
-            if (updatedDelivery && updatedDelivery.assignedToUid && updatedDelivery.assignedToUid !== user.uid) {
+            if (
+              updatedDelivery &&
+              updatedDelivery.assignedToUid &&
+              updatedDelivery.assignedToUid !== user.uid
+            ) {
               setSendDetailsTarget(updatedDelivery);
             }
           }}
+          onStartDelivery={(started) => {
+            void handleStartDelivery(started);
+          }}
         />
       )}
+
+      {/* Dedicated Delivery Details & Timeline Modal */}
+      <DeliveryDetailsModal
+        open={Boolean(detailsTarget)}
+        onClose={() => setDetailsTarget(null)}
+        delivery={detailsTarget}
+        order={
+          detailsTarget?.orderId
+            ? orders.find((o) => o.id === detailsTarget.orderId) || null
+            : null
+        }
+        customer={
+          detailsTarget
+            ? customers.find((c) => c.id === detailsTarget.customerId) || null
+            : null
+        }
+        collections={deliveryCollections}
+        isOnline={isOnline}
+        onViewCustomerProfile={onSelectCustomer}
+      />
 
       {/* Send Delivery Details Modal */}
       <SendDeliveryDetailsModal
@@ -1546,158 +1569,5 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
         />
       )}
     </>
-  );
-};
-
-const AssignDeliveryModal: React.FC<{
-  delivery: Delivery;
-  businessExpirySeconds: number;
-  owner: { uid: string; name: string };
-  riders: BusinessMembership[];
-  riderAvailabilities: RiderAvailability[];
-  onClose: () => void;
-  onDone: (message: string, updatedDelivery?: Delivery) => void;
-}> = ({ delivery, businessExpirySeconds, owner, riders, riderAvailabilities, onClose, onDone }) => {
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [selectedRiderUid, setSelectedRiderUid] = useState('');
-
-  const isReassign = ['assigned', 'pending_acceptance', 'accepted', 'reassigned'].includes(delivery.status);
-
-  const evaluatedRiders = riders.map((r) => {
-    const avail = riderAvailabilities.find((a) => a.uid === r.uid);
-    const check = isRiderEligible(r, avail);
-    return { rider: r, avail, ...check };
-  });
-
-  const eligible = evaluatedRiders.filter((e) => e.eligible).map((e) => e.rider);
-
-  const handleDeliverMyself = async () => {
-    setBusy(true);
-    setErr(null);
-    try {
-      const updated = await assignDeliveryOwnerSelf(delivery, owner);
-      onDone(`${delivery.deliveryNumber} assigned to you for personal delivery.`, updated);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Unable to assign.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAutoBroadcast = async () => {
-    setBusy(true);
-    setErr(null);
-    try {
-      await broadcastAutomaticDispatch(delivery, eligible, businessExpirySeconds, owner);
-      onDone(`Broadcast sent to ${eligible.length} available rider(s). Expires in ${businessExpirySeconds}s.`);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Unable to broadcast dispatch.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSpecific = async () => {
-    const target = riders.find((r) => r.uid === selectedRiderUid);
-    if (!target) return;
-    setBusy(true);
-    setErr(null);
-    try {
-      const updated = await assignDeliverySpecificRider(delivery, { uid: target.uid, name: target.displayName }, owner, isReassign);
-      onDone(
-        `${delivery.deliveryNumber} ${isReassign ? 'reassigned' : 'assigned'} directly to ${target.displayName}.`,
-        updated
-      );
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Unable to assign rider.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <ModalSheet
-      open
-      onClose={onClose}
-      title={`Assign ${delivery.deliveryNumber}`}
-      subtitle={`Customer: ${delivery.customerName}`}
-      size="md"
-    >
-      <div className="space-y-4">
-        {err && (
-          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{err}</div>
-        )}
-
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void handleDeliverMyself()}
-          className="w-full p-4 rounded-[20px] dp-glass-regular hover:bg-white/80 text-left flex items-start gap-3 transition-all"
-        >
-          <UserCheck className="w-5 h-5 text-[#0A1C3F] shrink-0 mt-0.5" />
-          <div>
-            <p className="text-sm font-bold text-[#0A1C3F]">Deliver Myself</p>
-            <p className="text-xs text-slate-600 mt-0.5">
-              Assign to your account without broadcasting to riders or switching roles.
-            </p>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          disabled={busy || eligible.length === 0}
-          onClick={() => void handleAutoBroadcast()}
-          className="w-full p-4 rounded-[20px] dp-glass-amber text-left flex items-start gap-3 transition-all disabled:opacity-50"
-        >
-          <Radio className="w-5 h-5 text-[#FF6B00] shrink-0 mt-0.5" />
-          <div>
-            <p className="text-sm font-bold text-[#0A1C3F]">
-              Automatic Rider Assignment ({eligible.length} eligible)
-            </p>
-            <p className="text-xs text-slate-600 mt-0.5">
-              Simultaneously broadcasts to all Available riders with fresh presence. First server-confirmed acceptance wins. Expires in {businessExpirySeconds}s.
-            </p>
-          </div>
-        </button>
-
-        <div className="p-4 rounded-[20px] dp-glass-regular space-y-3">
-          <div className="flex items-start gap-3">
-            <UserPlus className="w-5 h-5 text-[#0A1C3F] shrink-0 mt-0.5" />
-            <div>
-              <p className="text-sm font-bold text-[#0A1C3F]">Assign Specific Rider</p>
-              <p className="text-xs text-slate-600 mt-0.5">Assign directly without broadcasting to other riders.</p>
-            </div>
-          </div>
-          {riders.length === 0 ? (
-            <p className="text-xs text-slate-500">Invite riders under Account → Team and Business first.</p>
-          ) : (
-            <div className="flex gap-2">
-              <GlassSelect
-                size="sm"
-                className="flex-1 min-w-0"
-                value={selectedRiderUid}
-                onChange={setSelectedRiderUid}
-                placeholder="Choose rider"
-                ariaLabel="Rider"
-                options={evaluatedRiders.map(({ rider, eligible: ok, reason }) => ({
-                  value: rider.uid,
-                  label: rider.displayName,
-                  sublabel: ok ? 'Available' : reason,
-                }))}
-              />
-              <button
-                type="button"
-                disabled={busy || !selectedRiderUid}
-                onClick={() => void handleSpecific()}
-                className="px-5 h-10 rounded-full dp-glass-navy-cta text-xs font-semibold disabled:opacity-50"
-              >
-                Assign
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
-    </ModalSheet>
   );
 };

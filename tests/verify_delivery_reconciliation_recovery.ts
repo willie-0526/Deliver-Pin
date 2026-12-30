@@ -605,7 +605,10 @@ check('Integration contracts: localDb direct lookups, atomic SalesOrdersView sav
 
   const salesOrdersSrc = readRepoFile('src/modules/business/SalesOrdersView.tsx');
   assert.match(salesOrdersSrc, /saveOrderWithDelivery/);
-  assert.equal(/\bsaveDelivery\b/.test(salesOrdersSrc), false);
+  const onSaveBlock = salesOrdersSrc.match(/onSave=\{async \(order,[\s\S]*?\n\s*\}\}/)?.[0] || '';
+  assert.ok(onSaveBlock.length > 0, 'Expected CreateOrderModal onSave handler');
+  assert.match(onSaveBlock, /saveOrderWithDelivery/);
+  assert.equal(/\bsaveDelivery\b/.test(onSaveBlock), false);
 
   const deliveriesViewSrc = readRepoFile('src/modules/business/DeliveriesAndRouteView.tsx');
   assert.match(deliveriesViewSrc, /recovered missing order from this device/);

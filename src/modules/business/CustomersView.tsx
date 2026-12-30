@@ -341,7 +341,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
           className="sticky top-0 z-30 px-2.5 pt-2 pb-2 lg:px-3 lg:pt-3 dp-sticky-scrim"
         >
         <div className="rounded-[22px] dp-glass-navy text-white px-3.5 sm:px-5 pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => {
@@ -1064,7 +1064,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                     />
                   )}
                   {c.outstandingBalanceMinor > 0 && (
-                    <p className="text-xs font-mono font-bold text-[#0A1C3F] tabular-nums shrink-0 px-2.5 py-1 rounded-full bg-white/60 dark:bg-white/10">
+                    <p className="text-xs font-mono font-bold text-red-600 dark:text-red-400 tabular-nums shrink-0 px-2.5 py-1 rounded-full bg-red-50 border border-red-200/80 dark:bg-red-950/40 dark:border-red-800/60">
                       {formatMoney(c.outstandingBalanceMinor)}
                     </p>
                   )}

@@ -14,7 +14,10 @@ import {
 
 initializeApp();
 
-const db = getFirestore();
+const FIRESTORE_DATABASE_ID =
+  process.env.FIRESTORE_DATABASE_ID || 'ai-studio-e88b2422-6418-4160-a2df-1551036dab25';
+
+const db = getFirestore(FIRESTORE_DATABASE_ID);
 const messaging = getMessaging();
 
 /**
@@ -31,6 +34,7 @@ const messaging = getMessaging();
  */
 export const onBusinessNotificationEventCreated = onDocumentCreated(
   {
+    database: FIRESTORE_DATABASE_ID,
     document: 'businesses/{businessId}/notificationEvents/{eventId}',
     region: 'europe-west2',
     retry: true,
