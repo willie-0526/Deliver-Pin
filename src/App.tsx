@@ -21,7 +21,10 @@ import { PosGoogleRecoveryScreen } from './components/PosGoogleRecoveryScreen';
 import { SplashScreen } from './components/SplashScreen';
 import { WorkspaceSwitcher } from './components/WorkspaceSwitcher';
 import { AppProvider, useApp, type PrimaryTab } from './core/AppContext';
-import { appNavigationManager } from './core/navigation/hierarchicalNavigation';
+import {
+  appNavigationManager,
+  shouldShowBottomNav,
+} from './core/navigation/hierarchicalNavigation';
 import type { Customer, Delivery, InvitationPreview, Order } from './core/types';
 import { CustomersView } from './modules/business/CustomersView';
 import { DeliveriesAndRouteView } from './modules/business/DeliveriesAndRouteView';
@@ -558,9 +561,13 @@ const AppShell: React.FC = () => {
   };
 
   const handleNavClick = (id: PrimaryTab) => {
-    // Switching major sections preserves each section's independent internal stack
+    // Switching major sections preserves each section's independent internal stack without creating Back entries
     setActiveTab(id);
   };
+
+  // Single authoritative visibility rule derived strictly from the central ROUTE_REGISTRY
+  const isAtSectionRoot = shouldShowBottomNav(navSnapshot);
+  const showBottomNav = isAtSectionRoot && !mobileKeyboardOpen;
 
   const renderMain = () => {
     if (activeTab === 'account') {
@@ -787,8 +794,8 @@ const AppShell: React.FC = () => {
 
       {/* Main Content Area (sole vertical scroll container on both mobile and desktop) */}
       <main
-        className={`flex-1 flex flex-col min-w-0 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain lg:h-[100dvh] lg:pb-6 relative ${
-          mobileKeyboardOpen ? 'pb-4' : 'pb-[calc(84px+env(safe-area-inset-bottom,0px))]'
+        className={`flex-1 flex flex-col min-w-0 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain lg:h-[100dvh] lg:pb-6 relative transition-[padding-bottom] duration-200 ease-out ${
+          showBottomNav ? 'pb-[calc(84px+env(safe-area-inset-bottom,0px))]' : 'pb-4'
         }`}
       >
         {sidebarCollapsed && (
@@ -840,12 +847,12 @@ const AppShell: React.FC = () => {
         </div>
       </main>
 
-      {/* Mobile Stationary Viewport-Root Bottom Navigation (WhatsApp-style) */}
+      {/* Mobile Stationary Viewport-Root Bottom Navigation (visible strictly at main section roots) */}
       {typeof document !== 'undefined' &&
-        !mobileKeyboardOpen &&
+        showBottomNav &&
         createPortal(
           <nav
-            className="lg:hidden fixed left-0 right-0 bottom-0 z-40 dp-glass-navigation overflow-hidden pb-safe"
+            className="lg:hidden fixed left-0 right-0 bottom-0 z-40 dp-glass-navigation overflow-hidden pb-safe animate-dp-fade"
             aria-label="Bottom navigation"
           >
             <span aria-hidden="true" className="dp-refract-layer dp-refract-layer-soft opacity-45" />

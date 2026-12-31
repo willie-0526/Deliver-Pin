@@ -23,12 +23,18 @@ export type RouteId =
   | 'customers:edit'
   | 'deliveries:root'
   | 'deliveries:route'
+  | 'deliveries:detail'
+  | 'deliveries:edit'
   | 'sales:root'
   | 'sales:orders'
+  | 'sales:order_detail'
   | 'sales:products'
+  | 'sales:product_detail'
   | 'sales:sales'
+  | 'sales:sale_detail'
   | 'sales:inventory'
   | 'sales:expenses'
+  | 'sales:expense_detail'
   | 'sales:ledger'
   | 'sales:reports'
   | 'sales:pos'
@@ -62,9 +68,12 @@ export type OverlayKind = 'modal' | 'drawer' | 'menu';
 
 export interface RouteDefinition {
   id: RouteId;
+  title: string;
   section: SectionId;
   parentRouteId: RouteId | null;
   isRoot: boolean;
+  /** Strictly true ONLY for main section root screens. Nested screens occupy the full viewport. */
+  showBottomNav: boolean;
   hashPath: string;
   acceptsEntityId?: boolean;
 }
@@ -124,210 +133,345 @@ export const SECTION_ROOT_ROUTES: Record<SectionId, RouteId> = {
 export const ROUTE_REGISTRY: Record<RouteId, RouteDefinition> = {
   'home:root': {
     id: 'home:root',
+    title: 'Pin Here',
     section: 'home',
     parentRouteId: null,
     isRoot: true,
+    showBottomNav: true,
     hashPath: '/home',
   },
   'customers:root': {
     id: 'customers:root',
+    title: 'Customers',
     section: 'customers',
     parentRouteId: null,
     isRoot: true,
+    showBottomNav: true,
     hashPath: '/customers',
   },
   'customers:detail': {
     id: 'customers:detail',
+    title: 'Customer Details',
     section: 'customers',
     parentRouteId: 'customers:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/customers/detail',
     acceptsEntityId: true,
   },
   'customers:edit': {
     id: 'customers:edit',
+    title: 'Edit Customer',
     section: 'customers',
     parentRouteId: 'customers:detail',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/customers/edit',
     acceptsEntityId: true,
   },
   'deliveries:root': {
     id: 'deliveries:root',
+    title: 'Deliveries',
     section: 'deliveries',
     parentRouteId: null,
     isRoot: true,
+    showBottomNav: true,
     hashPath: '/deliveries',
   },
   'deliveries:route': {
     id: 'deliveries:route',
+    title: 'My Route',
     section: 'deliveries',
     parentRouteId: 'deliveries:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/deliveries/route',
+  },
+  'deliveries:detail': {
+    id: 'deliveries:detail',
+    title: 'Delivery Details',
+    section: 'deliveries',
+    parentRouteId: 'deliveries:root',
+    isRoot: false,
+    showBottomNav: false,
+    hashPath: '/deliveries/detail',
+    acceptsEntityId: true,
+  },
+  'deliveries:edit': {
+    id: 'deliveries:edit',
+    title: 'Edit Delivery',
+    section: 'deliveries',
+    parentRouteId: 'deliveries:detail',
+    isRoot: false,
+    showBottomNav: false,
+    hashPath: '/deliveries/edit',
+    acceptsEntityId: true,
   },
   'sales:root': {
     id: 'sales:root',
+    title: 'Sales',
     section: 'sales',
     parentRouteId: null,
     isRoot: true,
+    showBottomNav: true,
     hashPath: '/sales',
   },
   'sales:orders': {
     id: 'sales:orders',
+    title: 'Orders',
     section: 'sales',
     parentRouteId: 'sales:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/sales/orders',
+  },
+  'sales:order_detail': {
+    id: 'sales:order_detail',
+    title: 'Order Details',
+    section: 'sales',
+    parentRouteId: 'sales:orders',
+    isRoot: false,
+    showBottomNav: false,
+    hashPath: '/sales/orders/detail',
+    acceptsEntityId: true,
   },
   'sales:products': {
     id: 'sales:products',
+    title: 'Products',
     section: 'sales',
     parentRouteId: 'sales:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/sales/products',
+  },
+  'sales:product_detail': {
+    id: 'sales:product_detail',
+    title: 'Product Details',
+    section: 'sales',
+    parentRouteId: 'sales:products',
+    isRoot: false,
+    showBottomNav: false,
+    hashPath: '/sales/products/detail',
+    acceptsEntityId: true,
   },
   'sales:sales': {
     id: 'sales:sales',
+    title: 'Sales Records',
     section: 'sales',
     parentRouteId: 'sales:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/sales/records',
+  },
+  'sales:sale_detail': {
+    id: 'sales:sale_detail',
+    title: 'Sale Details',
+    section: 'sales',
+    parentRouteId: 'sales:sales',
+    isRoot: false,
+    showBottomNav: false,
+    hashPath: '/sales/records/detail',
+    acceptsEntityId: true,
   },
   'sales:inventory': {
     id: 'sales:inventory',
+    title: 'Inventory',
     section: 'sales',
     parentRouteId: 'sales:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/sales/inventory',
   },
   'sales:expenses': {
     id: 'sales:expenses',
+    title: 'Expenses',
     section: 'sales',
     parentRouteId: 'sales:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/sales/expenses',
+  },
+  'sales:expense_detail': {
+    id: 'sales:expense_detail',
+    title: 'Expense Details',
+    section: 'sales',
+    parentRouteId: 'sales:expenses',
+    isRoot: false,
+    showBottomNav: false,
+    hashPath: '/sales/expenses/detail',
+    acceptsEntityId: true,
   },
   'sales:ledger': {
     id: 'sales:ledger',
+    title: 'Financial Records',
     section: 'sales',
     parentRouteId: 'sales:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/sales/ledger',
   },
   'sales:reports': {
     id: 'sales:reports',
+    title: 'Financial Reports',
     section: 'sales',
     parentRouteId: 'sales:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/sales/reports',
   },
   'sales:pos': {
     id: 'sales:pos',
+    title: 'POS Mode',
     section: 'sales',
     parentRouteId: 'sales:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/sales/pos',
   },
   'account:root': {
     id: 'account:root',
+    title: 'Account',
     section: 'account',
     parentRouteId: null,
     isRoot: true,
+    showBottomNav: true,
     hashPath: '/account',
   },
   'account:profile': {
     id: 'account:profile',
+    title: 'Business Profile',
     section: 'account',
     parentRouteId: 'account:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/profile',
   },
   'account:team': {
     id: 'account:team',
+    title: 'Team Management',
     section: 'account',
     parentRouteId: 'account:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/team',
   },
   'account:about': {
     id: 'account:about',
+    title: 'About & Help',
     section: 'account',
     parentRouteId: 'account:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/about',
   },
   'account:settings': {
     id: 'account:settings',
+    title: 'Settings',
     section: 'account',
     parentRouteId: 'account:root',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings',
   },
   'account:settings:general': {
     id: 'account:settings:general',
+    title: 'General',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/general',
   },
   'account:settings:notifications': {
     id: 'account:settings:notifications',
+    title: 'Notifications',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/notifications',
   },
   'account:settings:location': {
     id: 'account:settings:location',
+    title: 'Location and Navigation',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/location',
   },
   'account:settings:maps': {
     id: 'account:settings:maps',
+    title: 'Download Maps',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/maps',
   },
   'account:settings:whatsapp': {
     id: 'account:settings:whatsapp',
+    title: 'WhatsApp Integration',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/whatsapp',
   },
   'account:settings:privacy': {
     id: 'account:settings:privacy',
+    title: 'Privacy and Security',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/privacy',
   },
   'account:settings:uploads': {
     id: 'account:settings:uploads',
+    title: 'Backup and Uploads',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/uploads',
   },
   'account:settings:pos': {
     id: 'account:settings:pos',
+    title: 'POS Mode Settings',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/pos',
   },
   'account:settings:account': {
     id: 'account:settings:account',
+    title: 'Account',
     section: 'account',
     parentRouteId: 'account:settings',
     isRoot: false,
+    showBottomNav: false,
     hashPath: '/account/settings/account',
   },
 };
+
+export function getRouteDefinition(routeId: RouteId): RouteDefinition {
+  return ROUTE_REGISTRY[routeId];
+}
+
+export function getRouteParent(routeId: RouteId): RouteId | null {
+  return ROUTE_REGISTRY[routeId]?.parentRouteId ?? null;
+}
+
+/**
+ * Single authoritative bottom-navigation visibility selector derived strictly
+ * from the central ROUTE_REGISTRY. Bottom navigation is visible ONLY at main section roots.
+ */
+export function shouldShowBottomNav(input: RouteId | NavigationSnapshot): boolean {
+  const routeId = typeof input === 'string' ? input : input.currentEntry.routeId;
+  return ROUTE_REGISTRY[routeId]?.showBottomNav === true;
+}
 
 const HASH_PATH_TO_ROUTE = new Map<string, RouteDefinition>();
 for (const def of Object.values(ROUTE_REGISTRY)) {
@@ -697,10 +841,20 @@ export class HierarchicalNavigationManager {
   }
 
   /**
-   * Pushes a nested route onto the CURRENT section's internal stack.
-   * Rejects routes belonging to another section to enforce stack isolation.
+   * Navigates to a route inside its owning section's internal stack.
+   *
+   * Same-level replacement rules:
+   * - Opening the same entity route with a different entityId (e.g. Customer A -> Customer B -> Customer C,
+   *   Delivery A -> Delivery B, Sale A -> Sale B) ALWAYS replaces the current top entry so Back returns
+   *   directly to the parent list instead of replaying previously viewed items.
+   * - When `replaceSameLevel` is true and the current top entry shares the exact same `parentRouteId`
+   *   (sibling screens like Sales tabs or Settings categories), it replaces the top entry in place so
+   *   Back always steps cleanly upward to the fixed parent screen.
    */
-  pushRoute(routeId: RouteId, options?: { entityId?: string; switchToOwnerSection?: boolean }): boolean {
+  pushRoute(
+    routeId: RouteId,
+    options?: { entityId?: string; switchToOwnerSection?: boolean; replaceSameLevel?: boolean }
+  ): boolean {
     if (!isValidRouteId(routeId)) return false;
     const def = ROUTE_REGISTRY[routeId];
     if (!this.allowedSections.includes(def.section)) return false;
@@ -725,6 +879,23 @@ export class HierarchicalNavigationManager {
 
     if (top && entriesEqual(top, nextEntry)) {
       return false; // Deduplicate rapid double-navigation
+    }
+
+    // ALWAYS replace when moving between same-level entity details (e.g. Customer A -> B -> C)
+    if (top && top.routeId === nextEntry.routeId && def.acceptsEntityId) {
+      stack[stack.length - 1] = nextEntry;
+      this.emit('replace');
+      return true;
+    }
+
+    // Replace sibling routes that share the same fixed parent when requested
+    if (top && options?.replaceSameLevel) {
+      const topDef = ROUTE_REGISTRY[top.routeId];
+      if (topDef && !topDef.isRoot && topDef.parentRouteId === def.parentRouteId) {
+        stack[stack.length - 1] = nextEntry;
+        this.emit('replace');
+        return true;
+      }
     }
 
     if (stack.length >= MAX_STACK_DEPTH) {

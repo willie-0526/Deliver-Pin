@@ -227,7 +227,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       return;
     }
-    appNavigationManager.pushRoute(`account:settings:${next}` as RouteId);
+    appNavigationManager.pushRoute(`account:settings:${next}` as RouteId, {
+      replaceSameLevel: true,
+    });
   };
   const [expiryInput, setExpiryInput] = useState(
     String(activeBusiness?.dispatchExpirySeconds || 60)

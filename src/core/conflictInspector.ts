@@ -80,6 +80,11 @@ export interface ConflictInspection {
   keepLocalConsequence: string;
   useRemoteConsequence: string;
   resolutionWarning: string | null;
+  collapsedSummary: {
+    primaryLine: string;
+    metaLine: string;
+    amountLabel: string | null;
+  };
 }
 
 type Rec = Record<string, unknown>;
@@ -1344,6 +1349,69 @@ export function inspectConflictRecord(
     ? null
     : 'This record type is not automatically written back by the standard conflict resolver. Please review carefully before continuing.';
 
+  const pickFieldValue = (keys: string[]): string | null => {
+    for (const key of keys) {
+      const f = summaryFields.find((item) => item.key === key);
+      if (!f) continue;
+      if (!isMissingText(f.localValue)) return f.localValue;
+      if (!isMissingText(f.remoteValue)) return f.remoteValue;
+    }
+    return null;
+  };
+
+  const primaryLine = (() => {
+    if (conflict.entityType === 'deliveries' || conflict.entityType === 'sales' || conflict.entityType === 'orders') {
+      const cust = pickFieldValue(['customer']);
+      return cust ? `${categoryLabel} · ${cust}` : title;
+    }
+    if (conflict.entityType === 'inventoryMovements') {
+      const supplier = pickFieldValue(['supplier']);
+      if (categoryLabel === 'Purchase' && supplier) {
+        return `${categoryLabel} · ${supplier}`;
+      }
+      return title;
+    }
+    if (conflict.entityType === 'products') {
+      const name = pickFieldValue(['name']);
+      return name ? `Product · ${name}` : title;
+    }
+    if (conflict.entityType === 'customers') {
+      const name = pickFieldValue(['name', 'customer']);
+      return name ? `Customer · ${name}` : title;
+    }
+    return title.startsWith(categoryLabel) ? title : `${categoryLabel} · ${title}`;
+  })();
+
+  const amountLabel = (() => {
+    const raw = pickFieldValue(['total', 'amount', 'price']);
+    if (!raw) return null;
+    if (/\bNot recorded\b|\bUnavailable\b|\bNot set\b/i.test(raw)) return null;
+    return raw;
+  })();
+
+  const metaParts: string[] = [];
+  if (conflict.entityType === 'products') {
+    const sku = pickFieldValue(['sku', 'category', 'unit']);
+    if (sku) metaParts.push(sku);
+    const stock = pickFieldValue(['stock']);
+    if (stock) metaParts.push(`Stock ${stock}`);
+  } else if (conflict.entityType === 'customers') {
+    const phone = pickFieldValue(['phone']);
+    if (phone) metaParts.push(phone);
+    const loc = pickFieldValue(['location']);
+    if (loc) metaParts.push(loc);
+    if (metaParts.length === 0 && transactionDateLabel !== 'Date not recorded') {
+      metaParts.push(transactionDateLabel);
+    }
+  } else if (transactionDateLabel !== 'Date not recorded') {
+    metaParts.push(transactionDateLabel);
+  }
+  if (amountLabel) {
+    metaParts.push(amountLabel);
+  }
+  const metaLine =
+    metaParts.length > 0 ? metaParts.join(' · ') : `${uniqueDiffs.length} difference${uniqueDiffs.length === 1 ? '' : 's'} to review`;
+
   return {
     conflictId: conflict.id,
     entityType: conflict.entityType,
@@ -1385,5 +1453,10 @@ export function inspectConflictRecord(
     useRemoteConsequence:
       'Retains the cloud version, replaces the copy saved on this device with the cloud version, and discards the conflicting pending upload from this device.',
     resolutionWarning,
+    collapsedSummary: {
+      primaryLine,
+      metaLine,
+      amountLabel,
+    },
   };
 }

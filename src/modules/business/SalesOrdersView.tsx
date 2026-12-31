@@ -148,15 +148,14 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     }
     return 'orders';
   })();
+  const isNestedSalesRoute =
+    salesStack[salesStack.length - 1]?.routeId !== 'sales:root';
   const setSubTab = (next: SalesSubTab) => {
     if (next === 'orders') {
-      const current = appNavigationManager.getSectionStack('sales');
-      if (current.length > 1 || current[0]?.routeId !== 'sales:root') {
-        appNavigationManager.pushRoute('sales:orders');
-      }
+      appNavigationManager.resetSectionToRoot('sales');
       return;
     }
-    appNavigationManager.pushRoute(`sales:${next}` as RouteId);
+    appNavigationManager.pushRoute(`sales:${next}` as RouteId, { replaceSameLevel: true });
   };
   const setPosOpen = (open: boolean) => {
     if (open) {
@@ -437,6 +436,8 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
       <PageLayoutShell
         title="Sales"
         subtitle="Products, deliveries & payments"
+        onBack={isNestedSalesRoute ? () => appNavigationManager.resolveBack() : undefined}
+        backLabel="Back to Sales"
         actions={
           <>
             {permissions.canManageProducts && (

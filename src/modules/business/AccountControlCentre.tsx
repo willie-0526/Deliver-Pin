@@ -122,7 +122,7 @@ export const AccountControlCentre: React.FC<AccountControlCentreProps> = ({
       appNavigationManager.resolveBack();
       return;
     }
-    appNavigationManager.pushRoute(`account:${section}`);
+    appNavigationManager.pushRoute(`account:${section}`, { replaceSameLevel: true });
   };
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [permTarget, setPermTarget] = useState<BusinessMembership | null>(null);

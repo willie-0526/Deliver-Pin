@@ -329,12 +329,38 @@ const makeConflict = (overrides: Partial<ConflictRecord>): ConflictRecord => ({
   assert.ok(res.differences[0].includes('metadata or timestamps'));
 }
 
-// 11. UI & engine safety contracts
+// 11. UI, collapsible card, ContinuousSwipePager & engine safety contracts
 {
   const ui = fs.readFileSync(path.resolve('src/modules/settings/ConflictResolutionSection.tsx'), 'utf8');
+  const pager = fs.readFileSync(path.resolve('src/components/ContinuousSwipePager.tsx'), 'utf8');
   const settings = fs.readFileSync(path.resolve('src/modules/settings/SettingsView.tsx'), 'utf8');
   const engine = fs.readFileSync(path.resolve('src/core/syncEngine.ts'), 'utf8');
 
+  // Collapsible card behavior & business summaries
+  assert.match(ui, /expandedCardIds/, 'Must track independent expanded/collapsed state per conflict card');
+  assert.match(ui, /View conflict details/);
+  assert.match(ui, /Hide conflict details/);
+  assert.match(ui, /grid-rows-\[1fr\]/);
+  assert.match(ui, /grid-rows-\[0fr\]/);
+  assert.match(ui, /collapsedSummary\.primaryLine/);
+  assert.match(ui, /collapsedSummary\.metaLine/);
+  assert.match(ui, /activeSide === 'local' \? 'Device Copy selected' : 'Cloud Copy selected'/);
+
+  // Continuous drag-follow swipe pager
+  assert.match(ui, /<ContinuousSwipePager/, 'Conflict comparison must use ContinuousSwipePager');
+  assert.match(pager, /onPointerDown/);
+  assert.match(pager, /onPointerMove/);
+  assert.match(pager, /onPointerUp/);
+  assert.match(pager, /onPointerCancel/);
+  assert.match(pager, /onLostPointerCapture/);
+  assert.match(pager, /setPointerCapture/);
+  assert.match(pager, /touch-pan-y/, 'Must preserve native vertical scrolling');
+  assert.match(pager, /translate3d\(/, 'Must move continuously via GPU-accelerated translate3d');
+  assert.match(pager, /track\.style\.transition = 'none'/, 'Must follow finger directly with zero lag during drag');
+  assert.match(pager, /SETTLE_DURATION_MS/, 'Must animate smoothly only on release settling');
+  assert.match(pager, /0\.25/, 'Must apply gentle rubber-band resistance past outer bounds');
+
+  // Navigation & resolution actions
   assert.match(ui, /Differences detected/);
   assert.match(ui, /View full details/);
   assert.match(ui, /Save Device Copy/);
@@ -345,15 +371,32 @@ const makeConflict = (overrides: Partial<ConflictRecord>): ConflictRecord => ({
   assert.match(ui, /ArrowLeft/);
   assert.match(ui, /md:hidden/, 'Must render dedicated mobile horizontal pager');
   assert.match(ui, /hidden md:grid md:grid-cols-2/, 'Must render side-by-side on md+ screens');
-  assert.match(ui, /translate-x-0/, 'Device Copy must start at index 0');
-  assert.match(ui, /-translate-x-1\/2/, 'Cloud Copy must slide horizontally');
-  assert.match(ui, /onTouchStart/);
-  assert.match(ui, /onTouchEnd/);
-  assert.match(ui, /Math\.abs\(dx\) <= Math\.abs\(dy\)/, 'Must guard vertical scrolling from accidental horizontal swipe');
   assert.match(ui, /<ModalSheet/, 'Must require confirmation modal before applying conflict resolution');
   assert.match(settings, /<ConflictResolutionSection/);
   assert.doesNotMatch(settings, /\{cf\.entityType\}: \{label\}/, 'Technical entityType: label must be removed');
   assert.match(engine, /export async function resolveConflictAndApply/, 'Existing resolution engine must remain intact');
+
+  // Verify collapsedSummary on sample Delivery, Sale, Purchase, Product conflicts
+  const delSummary = inspectConflictRecord(
+    makeConflict({
+      entityType: 'deliveries',
+      localRecord: { customerName: 'James Muiruri', orderTotalMinor: 110000, status: 'assigned', createdAt: baseTime },
+      remoteRecord: { customerName: 'James Muiruri', orderTotalMinor: 110000, status: 'completed', createdAt: baseTime },
+    })
+  ).collapsedSummary;
+  assert.equal(delSummary.primaryLine, 'Delivery · James Muiruri');
+  assert.ok(delSummary.metaLine.includes('1,100'));
+
+  const prodSummary = inspectConflictRecord(
+    makeConflict({
+      entityType: 'products',
+      localRecord: { name: 'Cooking Oil 2L', unit: 'bottle', sellingPriceMinor: 52000, stockQuantity: 14 },
+      remoteRecord: { name: 'Cooking Oil 2L', unit: 'bottle', sellingPriceMinor: 55000, stockQuantity: 14 },
+    })
+  ).collapsedSummary;
+  assert.equal(prodSummary.primaryLine, 'Product · Cooking Oil 2L');
+  assert.ok(prodSummary.metaLine.includes('520'));
+  assert.ok(prodSummary.metaLine.includes('Stock 14'));
 }
 
-console.log('✓ All 10 conflict resolution scenarios and swipeable UI/engine safety checks passed.');
+console.log('✓ All 10 conflict resolution scenarios, collapsible cards, ContinuousSwipePager & engine safety checks passed.');

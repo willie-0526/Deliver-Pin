@@ -41,7 +41,7 @@ assert.match(newModal, /<LineItemsEditor/);
 assert.match(lineItems, /export const LineItemsEditor/);
 
 // 3. Exact renames & removals
-assert.match(deliveries, /title="Deliveries"/);
+assert.match(deliveries, /title=\{subTab === 'route' \? 'My Route' : 'Deliveries'\}/);
 assert.doesNotMatch(deliveries, /title="Deliveries & Route"/);
 assert.match(deliveries, />\s*New Delivery\s*</);
 

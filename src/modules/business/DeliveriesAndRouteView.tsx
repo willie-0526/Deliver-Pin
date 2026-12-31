@@ -643,8 +643,10 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   return (
     <>
       <PageLayoutShell
-        title="Deliveries"
+        title={subTab === 'route' ? 'My Route' : 'Deliveries'}
         subtitle={`${deliveries.length} total · ${counts.pending + counts.out} open${openDispatches.length > 0 ? ` · ${openDispatches.length} broadcasts` : ''}${eligibleRiders.length > 0 ? ` · ${eligibleRiders.length} riders ready` : ''}`}
+        onBack={subTab === 'route' ? () => appNavigationManager.resolveBack() : undefined}
+        backLabel="Back to Deliveries"
         actions={
           <>
             <button

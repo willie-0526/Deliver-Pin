@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -11,6 +11,7 @@ import {
   Loader2,
   Smartphone,
 } from 'lucide-react';
+import { ContinuousSwipePager } from '../../components/ContinuousSwipePager';
 import { ModalSheet } from '../../components/ModalSheet';
 import {
   inspectConflictRecord,
@@ -121,30 +122,46 @@ const DetailSectionsView: React.FC<{ sections: ConflictDetailSection[] }> = ({ s
   </div>
 );
 
-interface TouchStartState {
-  conflictId: string;
-  x: number;
-  y: number;
-}
-
-const INTERACTIVE_SELECTOR = 'button, a, input, select, textarea, label';
-
 export const ConflictResolutionSection: React.FC<ConflictResolutionSectionProps> = ({
   conflicts,
   relatedData,
   onResolve,
 }) => {
+  // Independent expanded/collapsed state per conflict card (collapsed by default for clean scanning)
+  const [expandedCardIds, setExpandedCardIds] = useState<Record<string, boolean>>({});
   const [expandedSides, setExpandedSides] = useState<Record<string, boolean>>({});
   const [activeSideById, setActiveSideById] = useState<Record<string, 'local' | 'remote'>>({});
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [errorById, setErrorById] = useState<Record<string, string>>({});
-  const touchStartRef = useRef<TouchStartState | null>(null);
 
   const inspections = useMemo(
     () => conflicts.map((cf) => inspectConflictRecord(cf, relatedData)),
     [conflicts, relatedData]
   );
+
+  // Drop stale UI state only when a conflict is completely removed from the list
+  useEffect(() => {
+    const validIds = new Set(conflicts.map((c) => c.id));
+    setActiveSideById((prev) => {
+      let changed = false;
+      const next: Record<string, 'local' | 'remote'> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (validIds.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setExpandedCardIds((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (validIds.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [conflicts]);
 
   if (inspections.length === 0) return null;
 
@@ -155,41 +172,13 @@ export const ConflictResolutionSection: React.FC<ConflictResolutionSectionProps>
     setActiveSideById((prev) => ({ ...prev, [conflictId]: side }));
   };
 
+  const toggleCard = (conflictId: string) => {
+    setExpandedCardIds((prev) => ({ ...prev, [conflictId]: !prev[conflictId] }));
+  };
+
   const toggleDetails = (conflictId: string, side: 'local' | 'remote') => {
     const key = `${conflictId}_${side}`;
     setExpandedSides((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
-
-  const handleTouchStart = (conflictId: string, e: React.TouchEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement | null;
-    if (target?.closest(INTERACTIVE_SELECTOR)) {
-      touchStartRef.current = null;
-      return;
-    }
-    const touch = e.touches[0];
-    if (!touch) return;
-    touchStartRef.current = { conflictId, x: touch.clientX, y: touch.clientY };
-  };
-
-  const handleTouchEnd = (conflictId: string, e: React.TouchEvent<HTMLDivElement>) => {
-    const start = touchStartRef.current;
-    touchStartRef.current = null;
-    if (!start || start.conflictId !== conflictId) return;
-    const touch = e.changedTouches[0];
-    if (!touch) return;
-    const dx = touch.clientX - start.x;
-    const dy = touch.clientY - start.y;
-    // Vertical-scroll protection: only switch on clear, intentional horizontal swipes
-    if (Math.abs(dx) < 48 || Math.abs(dx) <= Math.abs(dy) * 1.6) {
-      return;
-    }
-    if (dx < 0) {
-      // Swipe right-to-left → Cloud Copy
-      setActiveSide(conflictId, 'remote');
-    } else {
-      // Swipe left-to-right → Device Copy
-      setActiveSide(conflictId, 'local');
-    }
   };
 
   const handleConfirmResolve = async () => {
@@ -226,12 +215,13 @@ export const ConflictResolutionSection: React.FC<ConflictResolutionSectionProps>
           Unresolved Conflicts ({inspections.length})
         </p>
         <p className="text-[0.6875rem] text-slate-600 dark:text-slate-400">
-          Review both versions carefully before choosing which copy to keep.
+          Tap a conflict to review both versions before choosing which copy to save.
         </p>
       </div>
 
-      <div className="space-y-4">
+      <div className="space-y-3">
         {inspections.map((item) => {
+          const isCardOpen = Boolean(expandedCardIds[item.conflictId]);
           const isResolving = resolvingId === item.conflictId;
           const activeSide = getActiveSide(item.conflictId);
           const localOpen = Boolean(expandedSides[`${item.conflictId}_local`]);
@@ -248,6 +238,7 @@ export const ConflictResolutionSection: React.FC<ConflictResolutionSectionProps>
             const consequence = isLocal ? item.keepLocalConsequence : item.useRemoteConsequence;
             const saveLabel = isLocal ? 'Save Device Copy' : 'Save Cloud Copy';
             const isSlideActive = !options.isMobileSlide || activeSide === side;
+            const canTab = isCardOpen && isSlideActive;
 
             return (
               <section
@@ -284,7 +275,7 @@ export const ConflictResolutionSection: React.FC<ConflictResolutionSectionProps>
 
                   <button
                     type="button"
-                    tabIndex={isSlideActive ? 0 : -1}
+                    tabIndex={canTab ? 0 : -1}
                     onClick={() => toggleDetails(item.conflictId, side)}
                     aria-expanded={isOpen}
                     className="w-full min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-[#0A1C3F] dark:text-slate-100 inline-flex items-center justify-center gap-1.5 transition-colors"
@@ -310,7 +301,7 @@ export const ConflictResolutionSection: React.FC<ConflictResolutionSectionProps>
                   {options.isMobileSlide && (
                     <button
                       type="button"
-                      tabIndex={isSlideActive ? 0 : -1}
+                      tabIndex={canTab ? 0 : -1}
                       onClick={() =>
                         setActiveSide(item.conflictId, isLocal ? 'remote' : 'local')
                       }
@@ -331,7 +322,7 @@ export const ConflictResolutionSection: React.FC<ConflictResolutionSectionProps>
                   )}
                   <button
                     type="button"
-                    tabIndex={isSlideActive ? 0 : -1}
+                    tabIndex={canTab ? 0 : -1}
                     disabled={isResolving}
                     onClick={() => setPendingConfirm({ inspection: item, choice: side })}
                     className={`w-full min-h-[42px] px-4 rounded-full text-xs font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 ${
@@ -348,141 +339,176 @@ export const ConflictResolutionSection: React.FC<ConflictResolutionSectionProps>
             );
           };
 
+          const contentId = `conflict-panel-${item.conflictId}`;
+
           return (
             <article
               key={item.conflictId}
-              className="rounded-[24px] dp-glass-regular border border-slate-200 dark:border-white/20 p-4 sm:p-5 space-y-4"
+              className="rounded-[24px] dp-glass-regular border border-slate-200 dark:border-white/20 overflow-hidden"
             >
-              {/* A. Human-readable Card Heading */}
-              <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-slate-200 dark:border-white/10">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[0.625rem] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-white/15 text-[#0A1C3F] dark:text-slate-100">
-                      {item.categoryLabel}
-                    </span>
-                    <span className="text-[0.625rem] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 border border-amber-300 dark:border-amber-600/50 text-amber-900 dark:text-amber-200">
-                      {item.statusLabel}
-                    </span>
-                  </div>
-                  <h3 className="text-base font-bold text-[#0A1C3F] dark:text-slate-100 break-words">
-                    {item.title}
-                  </h3>
-                  <p className="text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span>{item.transactionDateLabel}</span>
-                    {item.transactionTimeLabel !== 'Time not recorded' && (
-                      <span>· {item.transactionTimeLabel}</span>
-                    )}
-                    {item.referenceLabel && (
-                      <span className="text-slate-500 dark:text-slate-400">
-                        · Ref {item.referenceLabel}
+              {/* Collapsible Summary Header (tapping anywhere on header toggles card independently) */}
+              <button
+                type="button"
+                onClick={() => toggleCard(item.conflictId)}
+                aria-expanded={isCardOpen}
+                aria-controls={contentId}
+                className="w-full text-left px-4 py-3.5 sm:px-5 sm:py-4 hover:bg-white/40 dark:hover:bg-white/5 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#FF6B00]"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-1 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[0.625rem] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 border border-amber-300 dark:border-amber-600/50 text-amber-900 dark:text-amber-200 inline-flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        Conflict
                       </span>
+                      <span className="text-[0.625rem] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-white/15 text-[#0A1C3F] dark:text-slate-100">
+                        {item.categoryLabel}
+                      </span>
+                      {item.referenceLabel && isCardOpen && (
+                        <span className="text-[0.625rem] font-medium text-slate-500 dark:text-slate-400">
+                          Ref {item.referenceLabel}
+                        </span>
+                      )}
+                    </div>
+                    <h3 className="text-sm sm:text-base font-bold text-[#0A1C3F] dark:text-slate-100 break-words leading-snug">
+                      {item.collapsedSummary.primaryLine}
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 tabular-nums break-words">
+                      {item.collapsedSummary.metaLine}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-2.5 flex items-center justify-between gap-2 text-xs font-semibold text-[#0A1C3F] dark:text-slate-200">
+                  <span className="inline-flex items-center gap-1 text-[#FF6B00]">
+                    {isCardOpen ? (
+                      <>
+                        <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                        Hide conflict details
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                        View conflict details
+                      </>
                     )}
-                  </p>
-                </div>
-              </div>
-
-              {/* Error banner if a resolution attempt failed */}
-              {rowError && (
-                <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-700/50 text-xs text-red-800 dark:text-red-200 font-medium">
-                  {rowError}
-                </div>
-              )}
-
-              {/* Missing or incomplete related record notice */}
-              {item.missingDataNotes.length > 0 && (
-                <div className="p-3 rounded-xl bg-sky-50/80 dark:bg-sky-950/35 border border-sky-200 dark:border-sky-700/50 text-xs text-sky-950 dark:text-sky-100 flex items-start gap-2">
-                  <Info className="w-4 h-4 text-sky-700 dark:text-sky-300 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    {item.missingDataNotes.map((note, idx) => (
-                      <p key={idx}>{note}</p>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Differences detected summary (always visible above both versions) */}
-              <div className="p-3.5 rounded-2xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-700/40 space-y-1.5">
-                <p className="text-xs font-bold text-amber-950 dark:text-amber-200">
-                  Differences detected
-                </p>
-                <ul className="space-y-1 text-xs text-amber-900 dark:text-amber-100 list-disc pl-4">
-                  {item.differences.map((diff, idx) => (
-                    <li key={idx} className="leading-snug">
-                      {diff}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-
-              {/* Version Comparison */}
-              <div className="rounded-2xl border border-slate-200 dark:border-white/15 bg-white/60 dark:bg-slate-900/35 p-3">
-                {/* Mobile: Horizontal single-panel swipeable pager starting on Device Copy */}
-                <div className="md:hidden space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 px-1">
-                    <span className="text-[0.6875rem] font-semibold text-[#0A1C3F] dark:text-slate-200">
-                      {activeSide === 'local' ? 'Device Copy · 1 of 2' : 'Cloud Copy · 2 of 2'}
+                  </span>
+                  {!isCardOpen && (
+                    <span className="text-[0.6875rem] font-medium text-slate-500 dark:text-slate-400">
+                      {activeSide === 'local' ? 'Device Copy selected' : 'Cloud Copy selected'}
                     </span>
-                    <div className="flex items-center gap-1.5" aria-label="Conflict version position">
-                      <button
-                        type="button"
-                        onClick={() => setActiveSide(item.conflictId, 'local')}
-                        aria-label="Show Device Copy"
-                        aria-current={activeSide === 'local' ? 'true' : undefined}
-                        className={`h-2 rounded-full transition-all ${
-                          activeSide === 'local'
-                            ? 'w-5 bg-[#0A1C3F] dark:bg-slate-100'
-                            : 'w-2 bg-slate-300 dark:bg-slate-600'
-                        }`}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setActiveSide(item.conflictId, 'remote')}
-                        aria-label="Show Cloud Copy"
-                        aria-current={activeSide === 'remote' ? 'true' : undefined}
-                        className={`h-2 rounded-full transition-all ${
-                          activeSide === 'remote'
-                            ? 'w-5 bg-[#0D9488]'
-                            : 'w-2 bg-slate-300 dark:bg-slate-600'
-                        }`}
-                      />
-                    </div>
-                  </div>
-
-                  <div
-                    className="overflow-hidden touch-pan-y"
-                    onTouchStart={(e) => handleTouchStart(item.conflictId, e)}
-                    onTouchEnd={(e) => handleTouchEnd(item.conflictId, e)}
-                    onTouchCancel={() => {
-                      touchStartRef.current = null;
-                    }}
-                  >
-                    <div
-                      className={`w-[200%] flex items-start transition-transform duration-200 ease-out ${
-                        activeSide === 'local' ? 'translate-x-0' : '-translate-x-1/2'
-                      }`}
-                    >
-                      <div className="w-1/2 shrink-0 pr-1">
-                        {renderVersionPanel('local', { isMobileSlide: true })}
-                      </div>
-                      <div className="w-1/2 shrink-0 pl-1">
-                        {renderVersionPanel('remote', { isMobileSlide: true })}
-                      </div>
-                    </div>
-                  </div>
+                  )}
                 </div>
+              </button>
 
-                {/* Wider screens (md+): Both versions side by side */}
-                <div className="hidden md:grid md:grid-cols-2 md:gap-3">
-                  {renderVersionPanel('local', { isMobileSlide: false })}
-                  {renderVersionPanel('remote', { isMobileSlide: false })}
+              {/* Smooth controlled expand/collapse body (preserves selected copy & scroll stability) */}
+              <div
+                id={contentId}
+                aria-hidden={!isCardOpen}
+                className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+                  isCardOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+                }`}
+              >
+                <div className="overflow-hidden min-h-0">
+                  <div className="px-4 pb-4 pt-3 sm:px-5 sm:pb-5 border-t border-slate-200 dark:border-white/10 space-y-4">
+                    {/* Error banner if a resolution attempt failed */}
+                    {rowError && (
+                      <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-700/50 text-xs text-red-800 dark:text-red-200 font-medium">
+                        {rowError}
+                      </div>
+                    )}
+
+                    {/* Missing or incomplete related record notice */}
+                    {item.missingDataNotes.length > 0 && (
+                      <div className="p-3 rounded-xl bg-sky-50/80 dark:bg-sky-950/35 border border-sky-200 dark:border-sky-700/50 text-xs text-sky-950 dark:text-sky-100 flex items-start gap-2">
+                        <Info className="w-4 h-4 text-sky-700 dark:text-sky-300 shrink-0 mt-0.5" />
+                        <div className="space-y-0.5">
+                          {item.missingDataNotes.map((note, idx) => (
+                            <p key={idx}>{note}</p>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Differences detected summary (always visible above both versions) */}
+                    <div className="p-3.5 rounded-2xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-700/40 space-y-1.5">
+                      <p className="text-xs font-bold text-amber-950 dark:text-amber-200">
+                        Differences detected
+                      </p>
+                      <ul className="space-y-1 text-xs text-amber-900 dark:text-amber-100 list-disc pl-4">
+                        {item.differences.map((diff, idx) => (
+                          <li key={idx} className="leading-snug">
+                            {diff}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    {/* Version Comparison */}
+                    <div className="rounded-2xl border border-slate-200 dark:border-white/15 bg-white/60 dark:bg-slate-900/35 p-3">
+                      {/* Mobile: Continuous drag-follow horizontal pager starting on Device Copy */}
+                      <div className="md:hidden space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 px-1">
+                          <span className="text-[0.6875rem] font-semibold text-[#0A1C3F] dark:text-slate-200">
+                            {activeSide === 'local' ? 'Device Copy · 1 of 2' : 'Cloud Copy · 2 of 2'}
+                          </span>
+                          <div className="flex items-center gap-1.5" aria-label="Conflict version position">
+                            <button
+                              type="button"
+                              tabIndex={isCardOpen ? 0 : -1}
+                              onClick={() => setActiveSide(item.conflictId, 'local')}
+                              aria-label="Show Device Copy"
+                              aria-current={activeSide === 'local' ? 'true' : undefined}
+                              className={`h-2 rounded-full transition-all ${
+                                activeSide === 'local'
+                                  ? 'w-5 bg-[#0A1C3F] dark:bg-slate-100'
+                                  : 'w-2 bg-slate-300 dark:bg-slate-600'
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              tabIndex={isCardOpen ? 0 : -1}
+                              onClick={() => setActiveSide(item.conflictId, 'remote')}
+                              aria-label="Show Cloud Copy"
+                              aria-current={activeSide === 'remote' ? 'true' : undefined}
+                              className={`h-2 rounded-full transition-all ${
+                                activeSide === 'remote'
+                                  ? 'w-5 bg-[#0D9488]'
+                                  : 'w-2 bg-slate-300 dark:bg-slate-600'
+                              }`}
+                            />
+                          </div>
+                        </div>
+
+                        <ContinuousSwipePager
+                          activeIndex={activeSide === 'local' ? 0 : 1}
+                          onIndexChange={(idx) =>
+                            setActiveSide(item.conflictId, idx === 0 ? 'local' : 'remote')
+                          }
+                          ariaLabel={`Compare Device Copy and Cloud Copy for ${item.collapsedSummary.primaryLine}`}
+                          slideClassName="px-0.5"
+                          disabled={!isCardOpen}
+                        >
+                          {renderVersionPanel('local', { isMobileSlide: true })}
+                          {renderVersionPanel('remote', { isMobileSlide: true })}
+                        </ContinuousSwipePager>
+                      </div>
+
+                      {/* Wider screens (md+): Both versions side by side */}
+                      <div className="hidden md:grid md:grid-cols-2 md:gap-3">
+                        {renderVersionPanel('local', { isMobileSlide: false })}
+                        {renderVersionPanel('remote', { isMobileSlide: false })}
+                      </div>
+                    </div>
+
+                    {item.resolutionWarning && (
+                      <p className="text-[0.6875rem] text-amber-800 dark:text-amber-300 font-medium">
+                        {item.resolutionWarning}
+                      </p>
+                    )}
+                  </div>
                 </div>
               </div>
-
-              {item.resolutionWarning && (
-                <p className="text-[0.6875rem] text-amber-800 dark:text-amber-300 font-medium">
-                  {item.resolutionWarning}
-                </p>
-              )}
             </article>
           );
         })}
