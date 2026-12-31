@@ -393,7 +393,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 type="button"
                 onClick={() => onCreateOrderForCustomer(liveCustomer)}
                 className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-full bg-white/12 border border-white/20 hover:bg-white/22 transition-colors"
-                aria-label="Create order for customer"
+                aria-label="New delivery for customer"
               >
                 <Plus className="w-4 h-4" />
               </button>
@@ -657,7 +657,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
             </a>
           </div>
 
-          {/* Outstanding balance & Create Order */}
+          {/* Outstanding balance & New Delivery */}
           <div className="flex items-center justify-between gap-4 dp-glass-prominent rounded-[24px] p-4 sm:p-5">
             <div>
               <p className="text-xs text-slate-600 font-medium">Outstanding balance</p>
@@ -671,7 +671,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 onClick={() => onCreateOrderForCustomer(liveCustomer)}
                 className="min-h-[44px] px-5 rounded-full dp-glass-orange-cta text-sm font-bold whitespace-nowrap shrink-0"
               >
-                Create Order
+                New Delivery
               </button>
             )}
           </div>

@@ -65,7 +65,7 @@ export type WizardScreen = 1 | 2 | 3 | 4 | 5;
 
 const SCREEN_TITLES: Record<WizardScreen, { title: string; subtitle: string }> = {
   1: { title: 'Select Customer', subtitle: 'Step 1 of 5 · Choose or add the recipient' },
-  2: { title: 'Create Order', subtitle: 'Step 2 of 5 · Items, payment & delivery notes' },
+  2: { title: 'New Delivery', subtitle: 'Step 2 of 5 · Items, payment & delivery notes' },
   3: { title: "Who's delivering?", subtitle: 'Step 3 of 5 · Choose Me, My Rider, or DeliverPin Rider' },
   4: { title: 'Payment Check', subtitle: 'Step 4 of 5 · Verify payment before dispatch' },
   5: { title: 'Delivery Progress', subtitle: 'Step 5 of 5 · Track status & completion' },

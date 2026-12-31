@@ -32,11 +32,11 @@
   --dp-text-secondary: #2B3D56; /* WCAG AA > 9:1 on light glass */
   --dp-text-muted: #465872;     /* WCAG AA > 6.5:1 on light glass */
 
-  /* Specular glass borders */
-  --dp-border: rgba(16, 40, 82, 0.12);
-  --dp-border-strong: rgba(16, 40, 82, 0.22);
-  --dp-border-input: rgba(16, 40, 82, 0.16);
-  --dp-divider: rgba(16, 40, 82, 0.09);
+  /* Defined subtle box & glass borders */
+  --dp-border: rgba(16, 40, 82, 0.22);
+  --dp-border-strong: rgba(16, 40, 82, 0.34);
+  --dp-border-input: rgba(16, 40, 82, 0.28);
+  --dp-divider: rgba(16, 40, 82, 0.16);
 
   /* Optical rim & depth */
   --dp-glass-rim: rgba(255, 255, 255, 0.82);
@@ -113,10 +113,10 @@
   --dp-text-secondary: #D4DFEE; /* WCAG AA > 11:1 on dark surface */
   --dp-text-muted: #A3B6D0;     /* WCAG AA > 6.5:1 on dark surface */
 
-  --dp-border: rgba(186, 214, 255, 0.2);
-  --dp-border-strong: rgba(186, 214, 255, 0.34);
-  --dp-border-input: rgba(186, 214, 255, 0.28);
-  --dp-divider: rgba(186, 214, 255, 0.14);
+  --dp-border: rgba(186, 214, 255, 0.28);
+  --dp-border-strong: rgba(186, 214, 255, 0.42);
+  --dp-border-input: rgba(186, 214, 255, 0.34);
+  --dp-divider: rgba(186, 214, 255, 0.20);
 
   --dp-glass-rim: rgba(218, 234, 255, 0.24);
   --dp-glass-rim-soft: rgba(218, 234, 255, 0.16);
@@ -316,10 +316,14 @@ html[data-text-size="xlarge"] select {
 
 .dp-glass-regular {
   background: var(--dp-glass-fill);
-  border: 1px solid var(--dp-glass-rim);
+  border: 1px solid rgba(16, 40, 82, 0.20);
   box-shadow: var(--dp-glass-inner), var(--dp-glass-shadow);
   -webkit-backdrop-filter: blur(var(--dp-blur-med)) saturate(var(--dp-saturate));
   backdrop-filter: blur(var(--dp-blur-med)) saturate(var(--dp-saturate));
+}
+
+.dark .dp-glass-regular {
+  border-color: rgba(186, 214, 255, 0.28);
 }
 
 .dp-glass-frosted {
@@ -337,7 +341,7 @@ html[data-text-size="xlarge"] select {
     rgba(255, 255, 255, 0.86) 0%,
     rgba(248, 251, 255, 0.72) 100%
   );
-  border: 1px solid rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(16, 40, 82, 0.22);
   box-shadow:
     inset 0 1.5px 0 rgba(255, 255, 255, 0.98),
     inset 0 -1px 0 rgba(10, 28, 63, 0.06),
@@ -352,7 +356,7 @@ html[data-text-size="xlarge"] select {
     rgba(24, 48, 92, 0.82) 0%,
     rgba(13, 28, 58, 0.78) 100%
   );
-  border-color: rgba(206, 226, 255, 0.24);
+  border-color: rgba(186, 214, 255, 0.30);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.18),
     inset 0 -1px 0 rgba(0, 0, 0, 0.28),
@@ -477,7 +481,7 @@ html[data-text-size="xlarge"] select {
     rgba(244, 247, 252, 0.88) 65%,
     rgba(252, 242, 234, 0.88) 100%
   );
-  border: 1px solid rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(16, 40, 82, 0.24);
   box-shadow: var(--dp-glass-shadow-lg), inset 0 1px 0 rgba(255, 255, 255, 0.95);
   -webkit-backdrop-filter: blur(28px) saturate(1.75);
   backdrop-filter: blur(28px) saturate(1.75);
@@ -490,7 +494,7 @@ html[data-text-size="xlarge"] select {
     rgba(9, 20, 44, 0.94) 68%,
     rgba(18, 24, 48, 0.94) 100%
   );
-  border-color: rgba(206, 226, 255, 0.22);
+  border-color: rgba(186, 214, 255, 0.32);
   box-shadow: var(--dp-glass-shadow-lg), inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
 
@@ -612,7 +616,7 @@ html[data-text-size="xlarge"] select {
 .dp-glass-input {
   background: rgba(255, 255, 255, 0.88);
   color: #0A1C3F;
-  border: 1px solid rgba(16, 40, 82, 0.14);
+  border: 1px solid rgba(16, 40, 82, 0.28);
   box-shadow: inset 0 1.5px 3px rgba(10, 28, 63, 0.06), 0 1px 0 rgba(255, 255, 255, 0.85);
   transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
 }
@@ -627,7 +631,7 @@ html[data-text-size="xlarge"] select {
 .dark .dp-glass-input {
   background: rgba(8, 19, 41, 0.84);
   color: #F1F5F9;
-  border-color: rgba(186, 214, 255, 0.22);
+  border-color: rgba(186, 214, 255, 0.34);
   box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.35), 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
@@ -760,7 +764,7 @@ html[data-text-size="xlarge"] select {
 /* Account Accordion Grouped Glass Container */
 .dp-glass-accordion {
   background: rgba(255, 255, 255, 0.72);
-  border: 1px solid rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(16, 40, 82, 0.22);
   box-shadow:
     inset 0 1.5px 0 rgba(255, 255, 255, 0.95),
     0 16px 40px -14px rgba(10, 28, 63, 0.18),
@@ -771,7 +775,7 @@ html[data-text-size="xlarge"] select {
 
 .dark .dp-glass-accordion {
   background: rgba(13, 29, 58, 0.72);
-  border-color: rgba(206, 226, 255, 0.2);
+  border-color: rgba(186, 214, 255, 0.28);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.16),
     0 18px 44px -12px rgba(0, 0, 0, 0.56);
@@ -800,16 +804,16 @@ html[data-text-size="xlarge"] select {
    Global UI Contrast & Outline Refinement (Light Mode)
    ============================================================ */
 :root:not(.dark) .border-slate-100 {
-  border-color: rgba(16, 40, 82, 0.09);
-}
-:root:not(.dark) .border-slate-200 {
   border-color: rgba(16, 40, 82, 0.14);
 }
-:root:not(.dark) .border-slate-300 {
+:root:not(.dark) .border-slate-200 {
   border-color: rgba(16, 40, 82, 0.22);
 }
+:root:not(.dark) .border-slate-300 {
+  border-color: rgba(16, 40, 82, 0.30);
+}
 :root:not(.dark) .divide-slate-100 > :not(:first-child) {
-  border-color: rgba(16, 40, 82, 0.09);
+  border-color: rgba(16, 40, 82, 0.14);
 }
 :root:not(.dark) .text-slate-400 {
   color: #55657B;

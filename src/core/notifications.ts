@@ -30,10 +30,10 @@ export interface NotificationCategoryMeta {
 export const NOTIFICATION_CATEGORY_META: Record<NotificationCategory, NotificationCategoryMeta> = {
   new_orders: {
     id: 'new_orders',
-    label: 'New orders',
-    description: 'Get notified when a new order is created or updated.',
+    label: 'New deliveries',
+    description: 'Get notified when a new delivery is created or updated.',
     channelId: 'dp_orders',
-    channelName: 'New Orders',
+    channelName: 'New Deliveries',
     importance: 'high',
   },
   delivery_assignments: {

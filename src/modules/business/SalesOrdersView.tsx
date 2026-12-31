@@ -6,7 +6,6 @@ import {
   Search,
   ShoppingBag,
   Store,
-  Trash2,
   Truck,
   X,
 } from 'lucide-react';
@@ -35,7 +34,7 @@ import {
 } from '../../core/navigation/hierarchicalNavigation';
 import { computeSaleProfitBreakdown } from '../../core/financials';
 import { localDb } from '../../core/localDb';
-import { formatMoney, multiplyMinor, toMinorUnits } from '../../core/money';
+import { formatMoney, toMinorUnits } from '../../core/money';
 import type {
   Customer,
   Delivery,
@@ -49,11 +48,11 @@ import type {
   SaleLineItem,
 } from '../../core/types';
 import { clampString, generateId, generateSequenceNumber, LIMITS } from '../../core/validation';
-import {
-  classifySubmittedPayment,
-  getDeterministicPaymentRecordId,
-} from '../../core/deliveryWorkflow';
+import { LineItemsEditor } from '../deliveries/LineItemsEditor';
+import { NewDeliveryModal } from '../deliveries/NewDeliveryModal';
 import { WhosDeliveringModal } from '../deliveries/WhosDeliveringModal';
+
+export { LineItemsEditor };
 import { ExpensesView } from './ExpensesView';
 import { FinancialRecordsView } from './FinancialRecordsView';
 import { FinancialReportsView } from './FinancialReportsView';
@@ -236,7 +235,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     return 'synced';
   };
 
-  // Open Create Order modal whenever invoked from Customer Details (even if already mounted)
+  // Open New Delivery modal whenever invoked with an initial customer (even if already mounted)
   useEffect(() => {
     if (initialCustomerForOrder) {
       setEditingOrder(null);
@@ -322,7 +321,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     () =>
       (
         [
-          { value: 'orders', label: 'Orders', sublabel: `${orders.length} record(s)`, show: true },
+          { value: 'orders', label: 'Deliveries', sublabel: `${orders.length} record(s)`, show: true },
           { value: 'products', label: 'Products', sublabel: `${products.length} item(s)`, show: true },
           { value: 'sales', label: 'Sales', sublabel: `${sales.length} record(s)`, show: true },
           { value: 'inventory', label: 'Inventory', sublabel: 'Stock movements', show: canManageInventory },
@@ -349,16 +348,10 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     subTab === 'products'
       ? 'Search products by name, SKU, or barcode…'
       : subTab === 'orders'
-        ? 'Search orders by customer, number, or item…'
+        ? 'Search deliveries by customer, number, or item…'
         : subTab === 'sales'
           ? 'Search sales by customer, receipt, or M-Pesa ref…'
-          : 'Search products, orders, or sales…';
-
-  const handleOpenNewOrder = () => {
-    setEditingOrder(null);
-    setRepeatSourceOrder(null);
-    setOrderModalOpen(true);
-  };
+          : 'Search products, deliveries, or sales…';
 
   const handleEditOrder = (order: Order) => {
     setRepeatSourceOrder(null);
@@ -397,7 +390,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
   const handleCancelOrder = async (order: Order) => {
     setActionMessage(null);
     try {
-      await cancelOrder(order.id, 'Cancelled from Sales & Orders');
+      await cancelOrder(order.id, 'Cancelled from Sales');
       setActionMessage({
         kind: 'ok',
         text: `${order.orderNumber} cancelled. Unpaid customer balance reversed.`,
@@ -442,8 +435,8 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
   return (
     <>
       <PageLayoutShell
-        title="Sales & Orders"
-        subtitle="Orders, products & payments"
+        title="Sales"
+        subtitle="Products, deliveries & payments"
         actions={
           <>
             {permissions.canManageProducts && (
@@ -467,16 +460,6 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
               >
                 <Plus className="w-3.5 h-3.5" />
                 Record Sale
-              </button>
-            )}
-            {permissions.canManageOrders && subTab !== 'sales' && (
-              <button
-                type="button"
-                onClick={handleOpenNewOrder}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-orange-cta text-xs font-bold"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                New Order
               </button>
             )}
           </>
@@ -513,7 +496,7 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                 value={subTab}
                 onChange={(v) => setSubTab(v as SalesSubTab)}
                 options={sectionOptions}
-                ariaLabel="Sales and orders section"
+                ariaLabel="Sales section"
                 className="w-[180px] sm:w-[210px] shrink-0"
                 buttonClassName="font-bold text-[#0A1C3F] dark:text-slate-100 dp-glass-control"
               />
@@ -589,26 +572,16 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
               <div className="w-12 h-12 rounded-full bg-white/75 border border-white/90 mx-auto flex items-center justify-center shadow-sm">
                 <Truck className="w-6 h-6 text-[#0A1C3F]/70" />
               </div>
-              <p className="text-sm font-bold text-[#0A1C3F]">No orders created yet</p>
+              <p className="text-sm font-bold text-[#0A1C3F]">No deliveries created yet</p>
               <p className="text-xs text-slate-600">
-                Create customer orders with multiple items, record partial or full payments, and schedule deliveries.
+                Create a new delivery from the Deliveries page.
               </p>
-              {permissions.canManageOrders && (
-                <button
-                  type="button"
-                  onClick={handleOpenNewOrder}
-                  className="mt-2 inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full dp-glass-orange-cta text-xs font-bold"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Create Order
-                </button>
-              )}
             </div>
           ) : filteredOrders.length === 0 ? (
             <div className="rounded-[26px] dp-glass-prominent p-8 text-center space-y-2">
-              <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">No matching orders found</p>
+              <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">No matching deliveries found</p>
               <p className="text-xs text-slate-600 dark:text-slate-300">
-                Try searching a different customer name, order number, or item.
+                Try searching a different customer name, delivery number, or item.
               </p>
               <button
                 type="button"
@@ -909,8 +882,8 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
         }}
       />
 
-      {/* Create / Edit / Repeat Order Modal */}
-      <CreateOrderModal
+      {/* Shared New Delivery / Edit / Repeat Modal */}
+      <NewDeliveryModal
         open={orderModalOpen}
         customers={customers}
         products={products}
@@ -1327,224 +1300,6 @@ const ProductModal: React.FC<{
   );
 };
 
-// --- Line Item Builder supporting existing products (editable price) + custom items ---
-export const LineItemsEditor: React.FC<{
-  products: Product[];
-  items: SaleLineItem[];
-  onChange: (items: SaleLineItem[]) => void;
-}> = ({ products, items, onChange }) => {
-  const [selectedProdId, setSelectedProdId] = useState('');
-  const [customName, setCustomName] = useState('');
-  const [unitPriceInput, setUnitPriceInput] = useState('');
-  const [customUnit, setCustomUnit] = useState('Piece');
-  const [qty, setQty] = useState('1');
-  const [lineError, setLineError] = useState<string | null>(null);
-
-  const handleSelectProduct = (prodId: string) => {
-    setSelectedProdId(prodId);
-    setLineError(null);
-    const prod = products.find((p) => p.id === prodId);
-    if (prod) {
-      setUnitPriceInput(String(prod.sellingPriceMinor / 100));
-    } else {
-      setUnitPriceInput('');
-    }
-  };
-
-  const addItem = () => {
-    setLineError(null);
-    const q = Number(qty);
-    if (!qty.trim() || !Number.isFinite(q) || q <= 0) {
-      setLineError('Quantity must be greater than 0.');
-      return;
-    }
-    const rawPrice = Number(unitPriceInput);
-    if (!unitPriceInput.trim() || !Number.isFinite(rawPrice) || rawPrice < 0) {
-      setLineError('Enter a valid non-negative unit price.');
-      return;
-    }
-    const unitMinor = toMinorUnits(unitPriceInput);
-
-    if (selectedProdId) {
-      const prod = products.find((p) => p.id === selectedProdId);
-      if (!prod) return;
-      const line: SaleLineItem = {
-        id: generateId('li'),
-        productId: prod.id,
-        sku: prod.sku || undefined,
-        name: prod.name,
-        unit: prod.unit,
-        quantity: q,
-        unitPriceMinor: unitMinor,
-        unitCostMinorSnapshot:
-          typeof prod.costPriceMinor === 'number' && Number.isFinite(prod.costPriceMinor)
-            ? prod.costPriceMinor
-            : null,
-        lineTotalMinor: multiplyMinor(unitMinor, q),
-      };
-      onChange([...items, line]);
-      setSelectedProdId('');
-      setUnitPriceInput('');
-      setQty('1');
-    } else if (customName.trim()) {
-      const line: SaleLineItem = {
-        id: generateId('li'),
-        productId: null,
-        name: clampString(customName, LIMITS.NAME_MAX),
-        unit: clampString(customUnit, LIMITS.UNIT_MAX) || 'Piece',
-        quantity: q,
-        unitPriceMinor: unitMinor,
-        lineTotalMinor: multiplyMinor(unitMinor, q),
-      };
-      onChange([...items, line]);
-      setCustomName('');
-      setUnitPriceInput('');
-      setCustomUnit('Piece');
-      setQty('1');
-    } else {
-      setLineError('Select a product or enter a custom item name.');
-    }
-  };
-
-  const updateItemQty = (id: string, nextQtyStr: string) => {
-    const q = Number(nextQtyStr);
-    if (!Number.isFinite(q) || q <= 0) return;
-    onChange(
-      items.map((item) =>
-        item.id === id ? { ...item, quantity: q, lineTotalMinor: multiplyMinor(item.unitPriceMinor, q) } : item
-      )
-    );
-  };
-
-  const totalQty = items.reduce((s, i) => s + i.quantity, 0);
-  const subtotalMinor = items.reduce((s, i) => s + i.lineTotalMinor, 0);
-
-  return (
-    <div className="space-y-3 border border-slate-200 rounded-xl p-3 bg-slate-50">
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-bold text-[#0A1C3F]">Order Items</span>
-        {items.length > 0 && (
-          <span className="text-[0.6875rem] font-semibold text-slate-600 tabular-nums">
-            {totalQty} total qty · {formatMoney(subtotalMinor)}
-          </span>
-        )}
-      </div>
-
-      {lineError && (
-        <div className="p-2 rounded-lg bg-red-50 border border-red-200 text-[0.6875rem] text-red-700 font-medium">
-          {lineError}
-        </div>
-      )}
-
-      {products.filter((p) => p.active).length > 0 && (
-        <GlassSelect
-          size="sm"
-          value={selectedProdId}
-          onChange={handleSelectProduct}
-          placeholder="Select catalog product (or add custom item below)"
-          ariaLabel="Catalog product"
-          options={[
-            { value: '', label: 'Select catalog product (or add custom item below)' },
-            ...products
-              .filter((p) => p.active)
-              .map((p) => ({
-                value: p.id,
-                label: p.name,
-                sublabel: `${formatMoney(p.sellingPriceMinor)}/${p.unit}`,
-              })),
-          ]}
-        />
-      )}
-
-      {!selectedProdId && (
-        <div className="grid grid-cols-3 gap-2">
-          <input
-            type="text"
-            value={customName}
-            onChange={(e) => setCustomName(e.target.value)}
-            placeholder="Custom item name"
-            className="col-span-2 h-10 px-4 rounded-full dp-glass-input text-xs"
-          />
-          <GlassSelect
-            size="sm"
-            value={customUnit}
-            onChange={setCustomUnit}
-            ariaLabel="Custom item unit"
-            options={PRODUCT_UNITS.map((u) => ({ value: u, label: u }))}
-          />
-        </div>
-      )}
-
-      <div className="grid grid-cols-3 gap-2">
-        <input
-          type="number"
-          min="0"
-          step="0.01"
-          value={unitPriceInput}
-          onChange={(e) => setUnitPriceInput(e.target.value)}
-          placeholder="Unit price (KES)"
-          aria-label="Unit price (KES)"
-          className="h-10 px-4 rounded-full dp-glass-input text-xs font-mono tabular-nums"
-        />
-        <input
-          type="number"
-          min="0.01"
-          step="any"
-          value={qty}
-          onChange={(e) => setQty(e.target.value)}
-          placeholder="Qty"
-          aria-label="Quantity"
-          className="h-10 px-4 rounded-full dp-glass-input text-xs font-mono tabular-nums"
-        />
-        <button
-          type="button"
-          onClick={addItem}
-          className="h-10 rounded-full dp-glass-navy-cta text-xs font-semibold"
-        >
-          Add Item
-        </button>
-      </div>
-
-      {items.length > 0 && (
-        <div className="divide-y divide-slate-200 bg-white rounded-lg border border-slate-200">
-          {items.map((item) => (
-            <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
-              <div className="min-w-0 flex-1">
-                <p className="font-semibold text-[#0A1C3F] truncate">{item.name}</p>
-                <p className="text-[0.6875rem] text-slate-500 tabular-nums">
-                  {formatMoney(item.unitPriceMinor)} / {item.unit}
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <input
-                  type="number"
-                  min="0.01"
-                  step="any"
-                  value={item.quantity}
-                  onChange={(e) => updateItemQty(item.id, e.target.value)}
-                  className="w-16 h-8 px-2 rounded border border-slate-300 text-xs font-mono tabular-nums text-center"
-                  aria-label={`Quantity for ${item.name}`}
-                />
-                <span className="font-bold text-[#0A1C3F] tabular-nums min-w-[74px] text-right">
-                  {formatMoney(item.lineTotalMinor)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onChange(items.filter((i) => i.id !== item.id))}
-                  className="text-slate-400 hover:text-red-600 p-1"
-                  aria-label="Remove item"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-};
-
 // --- Record Sale Modal ---
 const RecordSaleModal: React.FC<{
   open: boolean;
@@ -1774,446 +1529,6 @@ const RecordSaleModal: React.FC<{
         <p className="text-[0.6875rem] text-slate-600 bg-sky-50 border border-sky-200 rounded-lg p-2.5">
           Standard sales do not automatically adjust product stock. Use POS for automatic stock deduction.
         </p>
-      </form>
-    </ModalSheet>
-  );
-};
-
-// --- Create / Edit / Repeat Order Modal (+ Optional Linked Delivery with Locked GPS Snapshot) ---
-const CreateOrderModal: React.FC<{
-  open: boolean;
-  customers: Customer[];
-  products: Product[];
-  defaultCustomer: Customer | null;
-  editingOrder: Order | null;
-  repeatFromOrder: Order | null;
-  onClose: () => void;
-  onSave: (order: Order, customerBalanceDeltaMinor: number, delivery: Delivery | null) => Promise<void>;
-}> = ({ open, customers, products, defaultCustomer, editingOrder, repeatFromOrder, onClose, onSave }) => {
-  const [customerId, setCustomerId] = useState(defaultCustomer?.id || '');
-  const [items, setItems] = useState<SaleLineItem[]>([]);
-  const [discountInput, setDiscountInput] = useState('0');
-  const [initialPaymentStatus, setInitialPaymentStatus] = useState<PaymentStatus>('unpaid');
-  const [initialMethod, setInitialMethod] = useState<PaymentMethod>('mpesa');
-  const [initialPaidInput, setInitialPaidInput] = useState('');
-  const [initialRef, setInitialRef] = useState('');
-  const [deliveryRequired, setDeliveryRequired] = useState(true);
-  const [instructions, setInstructions] = useState('');
-  const [notes, setNotes] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const draftOrderIdRef = React.useRef<string | null>(null);
-  const draftDeliveryIdRef = React.useRef<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setError(null);
-    draftOrderIdRef.current = editingOrder?.id || null;
-    draftDeliveryIdRef.current = editingOrder?.deliveryId || null;
-    if (editingOrder) {
-      setCustomerId(editingOrder.customerId);
-      setItems(editingOrder.items.map((i) => ({ ...i })));
-      setDiscountInput(editingOrder.discountMinor ? String(editingOrder.discountMinor / 100) : '0');
-      setInitialPaymentStatus(getOrderPaymentStatus(editingOrder));
-      setInitialPaidInput(
-        editingOrder.amountPaidMinor ? String(editingOrder.amountPaidMinor / 100) : ''
-      );
-      setDeliveryRequired(editingOrder.deliveryRequired);
-      setNotes(editingOrder.notes || '');
-      setInstructions('');
-    } else if (repeatFromOrder) {
-      setCustomerId(repeatFromOrder.customerId);
-      setItems(repeatFromOrder.items.map((i) => ({ ...i, id: generateId('li') })));
-      setDiscountInput(repeatFromOrder.discountMinor ? String(repeatFromOrder.discountMinor / 100) : '0');
-      setInitialPaymentStatus('unpaid');
-      setInitialPaidInput('');
-      setInitialRef('');
-      setDeliveryRequired(repeatFromOrder.deliveryRequired);
-      setNotes(repeatFromOrder.notes || '');
-      setInstructions('');
-    } else {
-      setCustomerId(defaultCustomer?.id || '');
-      setItems([]);
-      setDiscountInput('0');
-      setInitialPaymentStatus('unpaid');
-      setInitialMethod('mpesa');
-      setInitialPaidInput('');
-      setInitialRef('');
-      setDeliveryRequired(true);
-      setInstructions('');
-      setNotes('');
-    }
-  }, [open, editingOrder, repeatFromOrder, defaultCustomer]);
-
-  const subtotalMinor = useMemo(() => items.reduce((s, i) => s + i.lineTotalMinor, 0), [items]);
-  const rawDiscountNum = discountInput.trim() ? Number(discountInput) : 0;
-  const discountMinor =
-    !Number.isFinite(rawDiscountNum) || rawDiscountNum < 0 || toMinorUnits(discountInput || '0') > subtotalMinor
-      ? 0
-      : toMinorUnits(discountInput || '0');
-  const totalMinor = Math.max(0, subtotalMinor - discountMinor);
-
-  const previewPaidMinor = useMemo(() => {
-    if (editingOrder) return getOrderAmountPaidMinor(editingOrder);
-    if (initialPaymentStatus === 'paid') return totalMinor;
-    if (initialPaymentStatus === 'partial') {
-      const n = Number(initialPaidInput);
-      if (Number.isFinite(n) && n >= 0) return Math.min(totalMinor, toMinorUnits(initialPaidInput));
-    }
-    return 0;
-  }, [editingOrder, initialPaymentStatus, initialPaidInput, totalMinor]);
-
-  const balanceMinor = Math.max(0, totalMinor - previewPaidMinor);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (saving) return;
-    setError(null);
-    const customer = customers.find((c) => c.id === customerId);
-    if (!customer) {
-      setError('Select a customer for this order.');
-      return;
-    }
-    if (items.length === 0) {
-      setError('Add at least one item before saving the order.');
-      return;
-    }
-    if (!Number.isFinite(rawDiscountNum) || rawDiscountNum < 0) {
-      setError('Discount cannot be negative.');
-      return;
-    }
-    if (toMinorUnits(discountInput || '0') > subtotalMinor) {
-      setError('Discount cannot exceed subtotal.');
-      return;
-    }
-
-    let amountPaidMinor = editingOrder ? getOrderAmountPaidMinor(editingOrder) : 0;
-    let paymentHistory: PaymentRecord[] = editingOrder?.paymentHistory ? [...editingOrder.paymentHistory] : [];
-    const now = Date.now();
-
-    if (!editingOrder) {
-      if (initialPaymentStatus === 'paid') {
-        amountPaidMinor = totalMinor;
-      } else if (initialPaymentStatus === 'partial') {
-        const rawPaid = Number(initialPaidInput);
-        if (!initialPaidInput.trim() || !Number.isFinite(rawPaid) || rawPaid < 0) {
-          setError('Enter a valid non-negative initial payment amount.');
-          return;
-        }
-        const parsed = toMinorUnits(initialPaidInput);
-        if (parsed > totalMinor) {
-          setError('Initial payment cannot exceed total order amount.');
-          return;
-        }
-        amountPaidMinor = parsed;
-      }
-      if (amountPaidMinor > 0) {
-        const ordIdForPay = draftOrderIdRef.current || generateId('ord');
-        if (!draftOrderIdRef.current) {
-          draftOrderIdRef.current = ordIdForPay;
-        }
-        paymentHistory = [
-          classifySubmittedPayment({
-            id: getDeterministicPaymentRecordId(ordIdForPay, initialMethod, initialRef, amountPaidMinor),
-            businessId: 'local',
-            orderId: ordIdForPay,
-            method: initialMethod,
-            amountMinor: amountPaidMinor,
-            reference: clampString(initialRef, 40) || undefined,
-            notes: 'Initial payment recorded with order',
-            recordedBy: 'local',
-            recordedByName: 'Business',
-            source: 'order',
-            paidDirectlyToBusiness: initialMethod === 'mpesa' || initialMethod === 'bank_transfer',
-          }),
-        ];
-      }
-    }
-
-    const nextPaymentStatus: PaymentStatus =
-      totalMinor > 0 && amountPaidMinor >= totalMinor
-        ? 'paid'
-        : amountPaidMinor > 0
-          ? 'partial'
-          : 'unpaid';
-
-    const orderId = editingOrder?.id || draftOrderIdRef.current || generateId('ord');
-    if (!editingOrder) draftOrderIdRef.current = orderId;
-    const createDelivery = deliveryRequired && (!editingOrder || !editingOrder.deliveryId);
-    const deliveryId =
-      editingOrder?.deliveryId ||
-      (createDelivery ? draftDeliveryIdRef.current || generateId('del') : null);
-    if (createDelivery && deliveryId && !editingOrder) draftDeliveryIdRef.current = deliveryId;
-
-    const newBalanceMinor = Math.max(0, totalMinor - amountPaidMinor);
-    const oldBalanceMinor = editingOrder
-      ? Math.max(0, editingOrder.totalMinor - getOrderAmountPaidMinor(editingOrder))
-      : 0;
-    const balanceDeltaMinor = newBalanceMinor - oldBalanceMinor;
-
-    const order: Order = {
-      id: orderId,
-      businessId: editingOrder?.businessId || 'local',
-      orderNumber: editingOrder?.orderNumber || generateSequenceNumber('ORD'),
-      customerId: customer.id,
-      customerName: customer.name,
-      items,
-      subtotalMinor,
-      discountMinor,
-      totalMinor,
-      amountPaidMinor,
-      paymentStatus: nextPaymentStatus,
-      paymentHistory,
-      status: editingOrder?.status || (deliveryRequired ? 'in_delivery' : 'confirmed'),
-      deliveryRequired,
-      deliveryId,
-      saleId: editingOrder?.saleId || null,
-      notes: clampString(notes, LIMITS.NOTES_MAX),
-      orderDate: editingOrder?.orderDate || editingOrder?.createdAt || now,
-      createdBy: editingOrder?.createdBy || 'local',
-      createdAt: editingOrder?.createdAt || now,
-      updatedAt: now,
-      version: editingOrder?.version || 0,
-    };
-
-    const delivery: Delivery | null =
-      createDelivery && deliveryId
-        ? {
-            id: deliveryId,
-            businessId: 'local',
-            deliveryNumber: generateSequenceNumber('DEL'),
-            customerId: customer.id,
-            customerName: customer.name,
-            customerPhone: customer.phone,
-            orderId,
-            orderNumber: order.orderNumber,
-            orderTotalMinor: totalMinor,
-            orderAmountPaidMinor: amountPaidMinor,
-            // Immutable destination snapshot preserved even if customer permanent pin changes later
-            destinationSnapshot:
-              customer.hasPin && customer.latitude !== null && customer.longitude !== null
-                ? {
-                    latitude: customer.latitude,
-                    longitude: customer.longitude,
-                    accuracyMeters: customer.accuracyMeters,
-                    address: customer.physicalAddress,
-                    neighbourhood: customer.neighbourhood,
-                    landmark: customer.landmark,
-                    locationDescription: customer.locationDescription,
-                    pinLabel: customer.pinLabel,
-                    source: customer.locationSource || 'manual',
-                    capturedAt: now,
-                  }
-                : null,
-            destinationLocked: true,
-            instructions: clampString(instructions || customer.notes, LIMITS.NOTES_MAX),
-            status: 'unassigned',
-            assignmentMode: null,
-            assignedToUid: null,
-            assignedToName: null,
-            assignedToRole: null,
-            activeDispatchId: null,
-            scheduledAt: null,
-            acceptedAt: null,
-            startedAt: null,
-            completedAt: null,
-            completionNotes: '',
-            recipientConfirmationName: '',
-            amountToCollectMinor: newBalanceMinor,
-            createdBy: 'local',
-            createdAt: now,
-            updatedAt: now,
-            version: 0,
-          }
-        : null;
-
-    setSaving(true);
-    try {
-      await onSave(order, balanceDeltaMinor, delivery);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save order.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <ModalSheet
-      open={open}
-      onClose={onClose}
-      title={editingOrder ? `Edit ${editingOrder.orderNumber}` : repeatFromOrder ? 'Repeat Order' : 'Create Order'}
-      subtitle={
-        editingOrder
-          ? 'Updates order totals and customer balance in place'
-          : 'Locks the delivery destination snapshot when scheduled'
-      }
-      size="lg"
-      footer={
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <p className="text-[0.6875rem] text-slate-500">Order total</p>
-            <p className="text-base font-bold text-[#0A1C3F] tabular-nums">{formatMoney(totalMinor)}</p>
-          </div>
-          <button
-            type="submit"
-            form="order-form"
-            disabled={saving || !customerId || items.length === 0}
-            className="min-h-[46px] px-6 rounded-full dp-glass-orange-cta text-sm font-bold disabled:opacity-50"
-          >
-            {saving ? 'Saving...' : editingOrder ? 'Save Changes' : 'Create Order'}
-          </button>
-        </div>
-      }
-    >
-      <form id="order-form" onSubmit={handleSubmit} className="space-y-4">
-        {error && (
-          <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
-            {error}
-          </div>
-        )}
-        <div>
-          <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Customer *</label>
-          <GlassSelect
-            required
-            size="sm"
-            disabled={Boolean(editingOrder)}
-            value={customerId}
-            onChange={setCustomerId}
-            placeholder="Choose customer"
-            ariaLabel="Order customer"
-            options={customers.map((c) => ({
-              value: c.id,
-              label: `${c.name} ${c.hasPin ? '(Pinned)' : '(No GPS pin)'}`,
-            }))}
-          />
-        </div>
-
-        <LineItemsEditor products={products} items={items} onChange={setItems} />
-
-        {/* Live Review Summary */}
-        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
-          <div className="flex items-center justify-between text-slate-600">
-            <span>Subtotal ({items.reduce((s, i) => s + i.quantity, 0)} qty)</span>
-            <span className="font-semibold tabular-nums">{formatMoney(subtotalMinor)}</span>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <label className="text-slate-600">Discount (KES)</label>
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              value={discountInput}
-              onChange={(e) => setDiscountInput(e.target.value)}
-              className="w-28 h-8 px-2 rounded border border-slate-300 bg-white text-xs font-mono tabular-nums text-right"
-            />
-          </div>
-          <div className="flex items-center justify-between text-[#0A1C3F] font-bold pt-1 border-t border-slate-200">
-            <span>Total</span>
-            <span className="tabular-nums">{formatMoney(totalMinor)}</span>
-          </div>
-          <div className="flex items-center justify-between text-slate-600">
-            <span>Paid / Balance</span>
-            <span className="tabular-nums">
-              <strong className="text-[#0D9488]">{formatMoney(previewPaidMinor)}</strong> /{' '}
-              <strong className={balanceMinor > 0 ? 'text-amber-700' : 'text-[#0D9488]'}>
-                {formatMoney(balanceMinor)}
-              </strong>
-            </span>
-          </div>
-        </div>
-
-        {!editingOrder && (
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Initial payment</label>
-              <GlassSelect
-                size="sm"
-                value={initialPaymentStatus}
-                onChange={(val) => setInitialPaymentStatus(val as PaymentStatus)}
-                ariaLabel="Initial payment status"
-                options={[
-                  { value: 'unpaid', label: 'Pay later / Unpaid' },
-                  { value: 'partial', label: 'Partial payment now' },
-                  { value: 'paid', label: 'Paid in full now' },
-                ]}
-              />
-            </div>
-            {initialPaymentStatus !== 'unpaid' && (
-              <div>
-                <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Method</label>
-                <GlassSelect
-                  size="sm"
-                  value={initialMethod}
-                  onChange={(val) => setInitialMethod(val as PaymentMethod)}
-                  ariaLabel="Initial payment method"
-                  options={[
-                    { value: 'mpesa', label: 'M-Pesa' },
-                    { value: 'cash', label: 'Cash' },
-                    { value: 'bank_transfer', label: 'Bank transfer' },
-                    { value: 'credit', label: 'Credit note' },
-                    { value: 'other', label: 'Other' },
-                  ]}
-                />
-              </div>
-            )}
-            {initialPaymentStatus === 'partial' && (
-              <div>
-                <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Amount paid now (KES)</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={initialPaidInput}
-                  onChange={(e) => setInitialPaidInput(e.target.value)}
-                  className="w-full h-10 px-4 rounded-full dp-glass-input text-xs font-mono tabular-nums"
-                />
-              </div>
-            )}
-            {initialPaymentStatus !== 'unpaid' && initialMethod === 'mpesa' && (
-              <div>
-                <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">M-Pesa code (optional)</label>
-                <input
-                  type="text"
-                  value={initialRef}
-                  onChange={(e) => setInitialRef(e.target.value)}
-                  placeholder="e.g. SLK4..."
-                  className="w-full h-10 px-4 rounded-full dp-glass-input text-xs font-mono uppercase"
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        <label className="flex items-center gap-2 text-xs font-semibold text-[#0A1C3F]">
-          <input
-            type="checkbox"
-            checked={deliveryRequired}
-            onChange={(e) => setDeliveryRequired(e.target.checked)}
-            className="rounded"
-          />
-          Requires delivery (creates linked delivery with locked GPS snapshot)
-        </label>
-        {deliveryRequired && (!editingOrder || !editingOrder.deliveryId) && (
-          <div>
-            <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Delivery instructions</label>
-            <input
-              type="text"
-              value={instructions}
-              onChange={(e) => setInstructions(e.target.value)}
-              placeholder="Gate code, call on arrival..."
-              className="w-full h-10 px-4 rounded-full dp-glass-input text-sm"
-            />
-          </div>
-        )}
-        <div>
-          <label className="block text-xs font-semibold text-[#0A1C3F] mb-1">Order notes</label>
-          <input
-            type="text"
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            className="w-full h-10 px-4 rounded-full dp-glass-input text-sm"
-          />
-        </div>
       </form>
     </ModalSheet>
   );

@@ -313,7 +313,7 @@ export const WhosDeliveringModal: React.FC<WhosDeliveringModalProps> = ({
                   max={LIMITS.DISPATCH_EXPIRY_MAX}
                   value={deadlineSeconds}
                   onChange={(e) => setDeadlineSeconds(Number(e.target.value) || 60)}
-                  className="w-16 h-8 px-2 rounded-lg border border-slate-300 bg-white text-xs text-right tabular-nums"
+                  className="w-16 h-8 px-2.5 rounded-full dp-glass-input text-xs text-right tabular-nums"
                 />
                 <span className="text-xs text-slate-600">sec</span>
               </div>
@@ -331,7 +331,7 @@ export const WhosDeliveringModal: React.FC<WhosDeliveringModalProps> = ({
         ) : (
           <div className="space-y-3">
             {/* Shared acceptance deadline setting */}
-            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl bg-white/70 border border-slate-200/80">
+            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl bg-white/75 border border-slate-200">
               <span className="text-xs font-semibold text-[#0A1C3F] flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-slate-600" />
                 Acceptance deadline
@@ -344,7 +344,7 @@ export const WhosDeliveringModal: React.FC<WhosDeliveringModalProps> = ({
                   value={deadlineSeconds}
                   onChange={(e) => setDeadlineSeconds(Number(e.target.value) || 60)}
                   aria-label="Acceptance deadline seconds"
-                  className="w-16 h-8 px-2 rounded-lg border border-slate-300 bg-white text-xs text-right tabular-nums"
+                  className="w-16 h-8 px-2.5 rounded-full dp-glass-input text-xs text-right tabular-nums"
                 />
                 <span className="text-xs text-slate-600">sec</span>
               </div>
@@ -361,7 +361,7 @@ export const WhosDeliveringModal: React.FC<WhosDeliveringModalProps> = ({
               <div>
                 <p className="text-sm font-bold text-[#0A1C3F]">Me</p>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Deliver this order personally. You can start right away or reassign later.
+                  Deliver this yourself. You can start right away or reassign later.
                 </p>
               </div>
             </button>

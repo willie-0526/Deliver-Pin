@@ -197,7 +197,7 @@ check('SalesOrdersView includes context-aware offline search bar with clear butt
   assert.match(salesView, /p\.barcode/);
   assert.match(salesView, /aria-label="Clear search"/);
   assert.match(salesView, /No matching products found/);
-  assert.match(salesView, /No matching orders found/);
+  assert.match(salesView, /No matching deliveries found/);
   assert.match(salesView, /No matching sales found/);
 });
 

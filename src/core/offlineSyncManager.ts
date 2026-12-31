@@ -68,7 +68,7 @@ export async function checkStorageQuota(): Promise<QuotaReport> {
       const remaining = totalBytes - usedBytes;
       if (remaining < LOW_QUOTA_THRESHOLD_BYTES) {
         const remMb = (remaining / (1024 * 1024)).toFixed(1);
-        warning = `Device storage is low (${remMb} MB remaining). Clear cached map tiles to free space without deleting business records.`;
+        warning = `Device storage is low (${remMb} MB remaining). Clear downloaded map data to free space without deleting business records.`;
       }
     }
     return { usedBytes, totalBytes, warning };

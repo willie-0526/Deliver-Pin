@@ -69,6 +69,7 @@ import {
 } from '../../core/deliveryWorkflow';
 import { DeliveryDetailsModal } from '../deliveries/DeliveryDetailsModal';
 import { MandatoryDeliveryExecutionModal } from '../deliveries/MandatoryDeliveryExecutionModal';
+import { NewDeliveryModal } from '../deliveries/NewDeliveryModal';
 import { WhosDeliveringModal } from '../deliveries/WhosDeliveringModal';
 import { GuidedOrderDeliveryWizard, type WizardScreen } from './GuidedOrderDeliveryWizard';
 
@@ -135,6 +136,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     navSnapshot,
     deliveries,
     orders,
+    products,
     customers,
     depotLocation,
     teamMembers,
@@ -148,6 +150,8 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
     settings,
     workspaceId,
     saveDelivery,
+    saveOrder,
+    saveOrderWithDelivery,
     persistDeliveryLocally,
     deliveryCollections,
     reconcileDeliveryToOrderAndSale,
@@ -639,7 +643,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   return (
     <>
       <PageLayoutShell
-        title="Deliveries & Route"
+        title="Deliveries"
         subtitle={`${deliveries.length} total · ${counts.pending + counts.out} open${openDispatches.length > 0 ? ` · ${openDispatches.length} broadcasts` : ''}${eligibleRiders.length > 0 ? ` · ${eligibleRiders.length} riders ready` : ''}`}
         actions={
           <>
@@ -660,7 +664,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-control text-[#0A1C3F] text-xs font-semibold"
               >
                 <Plus className="w-3.5 h-3.5" />
-                New
+                New Delivery
               </button>
             )}
           </>
@@ -738,7 +742,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
               <p className="text-xs text-slate-600 dark:text-slate-300">
                 {searchQuery.trim()
                   ? 'Try another name, phone, area, or clear your search.'
-                  : 'Create a delivery directly or from an Order.'}
+                  : 'Tap New Delivery to create a delivery.'}
               </p>
               {searchQuery.trim() && (
                 <button
@@ -1402,11 +1406,35 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
         </div>
       </PageLayoutShell>
 
-      {/* Guided Order-to-Delivery Wizard (replaces standalone orphan delivery creation) */}
-      <GuidedOrderDeliveryWizard
-        open={createOpen || wizardConfig.open}
-        onClose={() => {
+      {/* Shared New Delivery Modal (identical source of truth to Customer Details) */}
+      <NewDeliveryModal
+        open={createOpen}
+        customers={customers}
+        products={products}
+        defaultCustomer={null}
+        onClose={() => setCreateOpen(false)}
+        onSave={async (order, balanceDeltaMinor, delivery) => {
+          const orderPayload = { ...order, businessId: workspaceId, createdBy: user?.uid || 'local' };
+          let persistedDelivery: Delivery | null = null;
+          if (delivery) {
+            persistedDelivery = { ...delivery, businessId: workspaceId, createdBy: user?.uid || 'local' };
+            await saveOrderWithDelivery(orderPayload, persistedDelivery, balanceDeltaMinor);
+          } else {
+            await saveOrder(orderPayload, balanceDeltaMinor);
+          }
           setCreateOpen(false);
+          if (persistedDelivery) {
+            setAssignTarget(persistedDelivery);
+          } else {
+            setStatusMessage(`Delivery ${orderPayload.orderNumber} saved.`);
+          }
+        }}
+      />
+
+      {/* Existing Delivery Payment Check & Progress Flow */}
+      <GuidedOrderDeliveryWizard
+        open={wizardConfig.open}
+        onClose={() => {
           setWizardConfig({ open: false, step: 1, delivery: null });
         }}
         initialStep={wizardConfig.open ? wizardConfig.step : 1}

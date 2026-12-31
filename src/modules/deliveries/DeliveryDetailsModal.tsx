@@ -141,7 +141,7 @@ export const DeliveryDetailsModal: React.FC<DeliveryDetailsModalProps> = ({
           }
         }
       } else if (active && localRows.length === 0) {
-        setHistoryNotice('Offline — only locally cached history is shown.');
+        setHistoryNotice('Offline — only locally saved history is shown.');
       }
       if (active) setHistoryLoading(false);
     };
@@ -477,7 +477,7 @@ export const DeliveryDetailsModal: React.FC<DeliveryDetailsModalProps> = ({
           </div>
           <ol className="space-y-2.5">
             {timelineSteps.map((step) => (
-              <li key={step.key} className="flex items-start justify-between gap-3 text-xs border-b border-slate-200/60 pb-2 last:border-b-0 last:pb-0">
+              <li key={step.key} className="flex items-start justify-between gap-3 text-xs border-b border-slate-200 pb-2 last:border-b-0 last:pb-0">
                 <div className="flex items-center gap-2 min-w-0">
                   {step.done && step.tone !== 'danger' ? (
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />

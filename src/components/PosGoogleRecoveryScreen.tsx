@@ -150,7 +150,7 @@ export const PosGoogleRecoveryScreen: React.FC<PosGoogleRecoveryScreenProps> = (
             <div>
               <p className="font-bold">Internet connection required</p>
               <p className="mt-0.5">
-                Offline cached sessions cannot clear security recovery. Reconnect to the internet to continue with Google Sign-In.
+                Saved offline sessions cannot clear security recovery. Reconnect to the internet to continue with Google Sign-In.
               </p>
             </div>
           </div>

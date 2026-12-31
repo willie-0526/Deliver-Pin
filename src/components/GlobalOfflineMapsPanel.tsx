@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   AlertTriangle,
+  CheckCircle2,
   Download,
   Globe,
   Loader2,
@@ -13,6 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { ModalSheet } from './ModalSheet';
 import { formatBytes } from '../core/imageCompression';
 import {
   boundsAroundPointKm,
@@ -57,6 +59,8 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number; cached: number } | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [clearingMapData, setClearingMapData] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeTone, setNoticeTone] = useState<'ok' | 'warn'>('ok');
 
@@ -242,9 +246,9 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
     } else {
       setNoticeTone('ok');
       setNotice(
-        `Saved ${res.cachedCount} verified display tiles (${formatBytes(res.actualSizeBytes)}) for ${
+        `Downloaded ${res.cachedCount} map tiles (${formatBytes(res.actualSizeBytes)}) for ${
           duplicateRegion ? duplicateRegion.name : selectedPlace.shortName
-        } offline.`
+        } for offline use.`
       );
     }
   };
@@ -273,7 +277,7 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
     } else {
       setNoticeTone('ok');
       setNotice(
-        `Updated ${region.name}: ${res.cachedCount}/${res.total} map tiles verified offline (${formatBytes(res.actualSizeBytes)}).`
+        `Updated ${region.name}: ${res.cachedCount}/${res.total} map tiles downloaded (${formatBytes(res.actualSizeBytes)}).`
       );
     }
   };
@@ -284,8 +288,8 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
     await refreshAfterChange();
     setNoticeTone('ok');
     setNotice(
-      `Removed offline map tiles for ${region.name}${
-        freedBytes > 0 ? ` and recovered ${formatBytes(freedBytes)} of storage` : ''
+      `Removed downloaded map data for ${region.name}${
+        freedBytes > 0 ? ` and freed ${formatBytes(freedBytes)} of storage` : ''
       }. Customer locations were preserved.`
     );
   };
@@ -296,21 +300,23 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
 
   return (
     <div className="space-y-4 text-xs">
-      {/* Honest capability separation */}
-      <div className="p-3.5 rounded-2xl dp-glass-regular space-y-1 text-slate-700">
-        <p className="font-bold text-[#0A1C3F] flex items-center gap-1.5">
-          <Globe className="w-3.5 h-3.5 text-[#FF6B00]" />
-          Offline Map Capabilities
+      {/* Intro section */}
+      <div className="p-3.5 rounded-2xl dp-glass-regular space-y-2 text-slate-700">
+        <p className="text-sm font-bold text-[#0A1C3F] flex items-center gap-1.5">
+          <Globe className="w-4 h-4 text-[#FF6B00] shrink-0" />
+          Download maps worldwide to use while offline.
         </p>
-        <p>
-          • Place search: <span className="font-semibold">Requires internet</span> (OpenStreetMap Photon / Nominatim / Open-Meteo)
-        </p>
-        <p>
-          • Map display tiles: <span className="font-semibold text-[#0D9488]">Downloadable offline worldwide</span> (verified in browser Cache API)
-        </p>
-        <p>
-          • Road-network routing graphs: <span className="font-semibold text-amber-800">Not included in browser/WebView</span> (uses live OSRM when online; offline turn-by-turn requires a native routing engine)
-        </p>
+        <div className="text-[0.6875rem] text-slate-600 space-y-0.5 pt-1 border-t border-slate-200/70">
+          <p>
+            • Place search: <span className="font-semibold">Requires internet</span>
+          </p>
+          <p>
+            • Map display tiles: <span className="font-semibold text-[#0D9488]">Available offline after downloading</span> (saved on this device)
+          </p>
+          <p>
+            • Road-network routing graphs: <span className="font-semibold text-amber-800">Not included in browser or app-view downloads</span> (uses live routing when online; offline turn-by-turn routing is not included)
+          </p>
+        </div>
       </div>
 
       {/* Worldwide search bar + Manual coordinates toggle */}
@@ -605,20 +611,20 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Downloaded & Verified Regions */}
+      {/* Downloaded Regions */}
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
           <p className="font-bold text-[#0A1C3F]">
             Downloaded Regions ({downloadedRegions.length})
           </p>
           <span className="text-[0.6875rem] text-slate-500 tabular-nums">
-            {reconciling ? 'Verifying cache…' : `${formatBytes(totalStoredBytes)} stored`}
+            {reconciling ? 'Verifying downloads…' : `${formatBytes(totalStoredBytes)} stored`}
           </span>
         </div>
 
         {downloadedRegions.length === 0 ? (
           <p className="p-3 rounded-xl border border-slate-200 bg-slate-50 text-[0.6875rem] text-slate-600">
-            No offline map tiles are stored on this device yet. Search for a place, enter coordinates manually, or cache a preset below.
+            No offline maps are downloaded on this device yet. Search for a place, enter coordinates manually, or download a preset below.
           </p>
         ) : (
           downloadedRegions.map((r) => {
@@ -630,16 +636,24 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
                 key={r.id}
                 className="p-3.5 rounded-2xl dp-glass-prominent space-y-2"
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="font-bold text-[#0A1C3F] truncate">{r.name}</p>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <p className="font-bold text-[#0A1C3F] truncate">{r.name}</p>
+                      {!isPartial && (
+                        <span className="inline-flex items-center gap-1 text-[0.625rem] font-semibold px-1.5 py-0.5 rounded bg-teal-50 border border-teal-200 text-[#0F766E]">
+                          <CheckCircle2 className="w-3 h-3" />
+                          Downloaded
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[0.6875rem] text-slate-600 truncate">
                       {[r.country, r.adminRegion, r.detailLevel ? `${r.detailLevel} detail` : null]
                         .filter(Boolean)
                         .join(' · ') || r.description}
                     </p>
                     <p className="text-[0.6875rem] text-slate-600 mt-0.5 tabular-nums">
-                      {r.cachedTileCount}/{r.totalEstimatedTiles} tiles verified
+                      {r.cachedTileCount}/{r.totalEstimatedTiles} tiles downloaded
                       {r.estimatedSizeBytes ? ` · ${formatBytes(r.estimatedSizeBytes)}` : ''}
                       {isPartial ? ' · Incomplete' : ' · Ready offline'}
                       {r.downloadedAt ? ` · ${new Date(r.downloadedAt).toLocaleDateString()}` : ''}
@@ -652,6 +666,7 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
                       onClick={() =>
                         isBusy ? downloadAbortRef.current?.abort() : void handleUpdateRegion(r)
                       }
+                      aria-label={isBusy ? `Downloading ${r.name}, tap to stop` : `Download ${r.name} again`}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[0.6875rem] font-semibold text-[#0A1C3F] hover:bg-slate-50 disabled:opacity-50"
                     >
                       {isBusy ? (
@@ -660,38 +675,49 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
                         <RefreshCw className="w-3 h-3" />
                       )}
                       {isBusy && progress
-                        ? `Stop (${Math.round((progress.done / progress.total) * 100)}%)`
-                        : isPartial
-                          ? 'Resume'
-                          : 'Refresh'}
+                        ? `Downloading ${Math.round((progress.done / progress.total) * 100)}%`
+                        : 'Download Again'}
                     </button>
+                    {isBusy && (
+                      <button
+                        type="button"
+                        onClick={() => downloadAbortRef.current?.abort()}
+                        aria-label={`Stop downloading ${r.name}`}
+                        className="inline-flex items-center justify-center p-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setConfirmDeleteId(isConfirmingDelete ? null : r.id)}
                       className="inline-flex items-center justify-center p-1.5 rounded-lg border border-red-300 bg-white text-red-700 hover:bg-red-50"
-                      aria-label={`Delete ${r.name} offline tiles`}
+                      aria-label={`Remove download for ${r.name}`}
+                      title="Remove Download"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
                 {isConfirmingDelete && (
-                  <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-red-50 border border-red-200 text-[0.6875rem]">
-                    <span className="text-red-900">Delete offline tiles for {r.name}?</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-red-50 border border-red-200 text-[0.6875rem]">
+                    <span className="text-red-900">
+                      Remove download for {r.name}? You can download it again later when online.
+                    </span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(null)}
-                        className="px-2 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700"
+                        className="px-2.5 py-1 rounded border border-slate-300 bg-white font-semibold text-slate-700"
                       >
                         Cancel
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleDeleteRegion(r)}
-                        className="px-2 py-1 rounded bg-red-700 text-white font-bold"
+                        className="px-2.5 py-1 rounded bg-red-700 text-white font-bold"
                       >
-                        Delete
+                        Remove Download
                       </button>
                     </div>
                   </div>
@@ -721,23 +747,35 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
                       ~{r.totalEstimatedTiles} tiles · ~{formatBytes(r.estimatedSizeBytes || 0)}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={Boolean(downloadingId) && !isBusy}
-                    onClick={() =>
-                      isBusy ? downloadAbortRef.current?.abort() : void handleUpdateRegion(r)
-                    }
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-navy-cta text-xs font-semibold shrink-0 disabled:opacity-50"
-                  >
-                    {isBusy ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" />
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={Boolean(downloadingId) && !isBusy}
+                      onClick={() =>
+                        isBusy ? downloadAbortRef.current?.abort() : void handleUpdateRegion(r)
+                      }
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-navy-cta text-xs font-semibold shrink-0 disabled:opacity-50"
+                    >
+                      {isBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      {isBusy && progress
+                        ? `Downloading ${Math.round((progress.done / progress.total) * 100)}%`
+                        : 'Download'}
+                    </button>
+                    {isBusy && (
+                      <button
+                        type="button"
+                        onClick={() => downloadAbortRef.current?.abort()}
+                        aria-label={`Stop downloading ${r.name}`}
+                        className="inline-flex items-center justify-center p-2 rounded-full border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
                     )}
-                    {isBusy && progress
-                      ? `${Math.round((progress.done / progress.total) * 100)}%`
-                      : 'Cache'}
-                  </button>
+                  </div>
                 </div>
               );
             })}
@@ -748,17 +786,70 @@ export const GlobalOfflineMapsPanel: React.FC = () => {
       {downloadedRegions.length > 0 && (
         <button
           type="button"
-          onClick={async () => {
-            await clearOfflineTileCache();
-            await refreshAfterChange();
-            setNoticeTone('ok');
-            setNotice('Cached map tiles cleared. All customer, sales, order, and delivery records were preserved.');
-          }}
+          onClick={() => setConfirmClearOpen(true)}
           className="inline-flex items-center gap-1.5 text-slate-600 hover:text-red-700 font-semibold"
         >
           <Trash2 className="w-3.5 h-3.5" />
-          Clear Cached Map Tiles Only
+          Clear Downloaded Map Data
         </button>
+      )}
+
+      {confirmClearOpen && (
+        <ModalSheet
+          open
+          onClose={() => {
+            if (!clearingMapData) setConfirmClearOpen(false);
+          }}
+          title="Clear Downloaded Map Data"
+          subtitle="Remove offline maps from this device"
+          size="sm"
+          footer={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={clearingMapData}
+                onClick={() => setConfirmClearOpen(false)}
+                className="min-h-[40px] px-4 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearingMapData}
+                onClick={async () => {
+                  setClearingMapData(true);
+                  try {
+                    await clearOfflineTileCache();
+                    await refreshAfterChange();
+                    setNoticeTone('ok');
+                    setNotice(
+                      'Downloaded map data cleared. All customer, sales, order, and delivery records were preserved.'
+                    );
+                    setConfirmClearOpen(false);
+                  } finally {
+                    setClearingMapData(false);
+                  }
+                }}
+                className="min-h-[40px] px-4 rounded-full bg-red-700 hover:bg-red-800 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {clearingMapData && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Clear Downloaded Map Data
+              </button>
+            </div>
+          }
+        >
+          <div className="space-y-2.5 text-xs text-slate-700 leading-relaxed">
+            <p>
+              This will remove all downloaded map data from this device to free up storage space.
+            </p>
+            <p>
+              You may need an internet connection to download these map regions again.
+            </p>
+            <p className="p-2.5 rounded-xl bg-teal-50 border border-teal-200 text-[#0F766E] font-medium">
+              Your business records — including customers, deliveries, sales, and saved locations — will not be affected.
+            </p>
+          </div>
+        </ModalSheet>
       )}
     </div>
   );

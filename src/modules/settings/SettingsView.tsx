@@ -29,10 +29,12 @@ import {
 } from 'lucide-react';
 import { GlassSelect } from '../../components/GlassSelect';
 import { GlobalOfflineMapsPanel } from '../../components/GlobalOfflineMapsPanel';
+import { ModalSheet } from '../../components/ModalSheet';
 import { PageLayoutShell } from '../../components/PageLayoutShell';
 import { PosSecurityModal, type PosSecurityModalAction } from '../../components/PosSecurityModal';
 import { SupportReportModal } from '../../components/SupportReportModal';
 import { WhatsAppBusinessConnectionCard } from '../../components/WhatsAppBusinessConnectionCard';
+import { ConflictResolutionSection } from './ConflictResolutionSection';
 import { useApp } from '../../core/AppContext';
 import {
   appNavigationManager,
@@ -130,7 +132,7 @@ const SETTINGS_CATEGORIES: CategoryItem[] = [
   {
     id: 'maps',
     title: 'Download Maps',
-    subtitle: 'Search & cache map regions for offline viewing',
+    subtitle: 'Download maps worldwide to use while offline.',
     icon: Map,
   },
   {
@@ -192,6 +194,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     syncHealth,
     offlineDbStatus,
     conflicts,
+    customers,
+    products,
+    orders,
+    deliveries,
+    sales,
+    inventoryMovements,
+    teamMembers,
     isOfflineSessionRestored,
     cachedUserDisplay,
     isOnline,
@@ -226,7 +235,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [expiryMessage, setExpiryMessage] = useState<string | null>(null);
   const [expirySaving, setExpirySaving] = useState(false);
   const [uploadMessage, setUploadMessage] = useState<string | null>(null);
-  const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null);
+  const [confirmClearMapDataOpen, setConfirmClearMapDataOpen] = useState(false);
+  const [clearingMapData, setClearingMapData] = useState(false);
 
   const posBusinessKey = workspaceId || activeBusiness?.id || 'local';
   const savedPosPrefs: PosPreferences = {
@@ -1116,16 +1126,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="pt-1 flex justify-end">
                   <button
                     type="button"
-                    onClick={async () => {
-                      await clearOfflineTileCache();
-                      setUploadMessage(
-                        'Cached map tiles cleared. Business records were preserved.'
-                      );
-                    }}
+                    onClick={() => setConfirmClearMapDataOpen(true)}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-control text-[0.6875rem] font-semibold"
                   >
                     <Trash2 className="w-3 h-3" />
-                    Clear Map Tile Cache Only
+                    Clear Downloaded Map Data
                   </button>
                 </div>
               </div>
@@ -1147,85 +1152,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
 
             {conflicts.length > 0 && (
-              <div className="space-y-2 pt-2 border-t border-slate-200/70 dark:border-white/10">
-                <p className="font-bold text-amber-900 dark:text-amber-300 flex items-center gap-1.5">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                  Unresolved Conflicts ({conflicts.length})
-                </p>
-                {conflicts.map((cf) => {
-                  const localObj = (cf.localRecord || {}) as Record<string, unknown>;
-                  const remoteObj = (cf.remoteRecord || {}) as Record<string, unknown>;
-                  const label = String(
-                    localObj.name ||
-                      remoteObj.name ||
-                      localObj.deliveryNumber ||
-                      remoteObj.deliveryNumber ||
-                      localObj.saleNumber ||
-                      cf.entityId
-                  );
-                  const isResolving = resolvingConflictId === cf.id;
-                  return (
-                    <div
-                      key={cf.id}
-                      className="p-3 rounded-xl border border-amber-200 bg-amber-50/60 dark:bg-amber-950/30 dark:border-amber-700/40 space-y-2"
-                    >
-                      <p className="font-semibold text-[#0A1C3F] dark:text-slate-100">
-                        {cf.entityType}: {label}
-                      </p>
-                      <div className="grid grid-cols-2 gap-2 text-[0.6875rem]">
-                        <div className="p-2 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-white/10">
-                          <p className="font-bold text-[#0A1C3F] dark:text-slate-100">
-                            This Device (v{cf.localVersion})
-                          </p>
-                          <p className="text-slate-500 dark:text-slate-400">
-                            {new Date(cf.localUpdatedAt).toLocaleString()}
-                          </p>
-                        </div>
-                        <div className="p-2 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-white/10">
-                          <p className="font-bold text-[#0A1C3F] dark:text-slate-100">
-                            Cloud Copy (v{cf.remoteVersion})
-                          </p>
-                          <p className="text-slate-500 dark:text-slate-400">
-                            {new Date(cf.remoteUpdatedAt).toLocaleString()}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={isResolving}
-                          onClick={async () => {
-                            setResolvingConflictId(cf.id);
-                            try {
-                              await resolveConflict(cf.id, 'local');
-                            } finally {
-                              setResolvingConflictId(null);
-                            }
-                          }}
-                          className="flex-1 h-9 rounded-full dp-glass-navy-cta text-[0.6875rem] font-semibold disabled:opacity-50"
-                        >
-                          Keep Device Copy
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isResolving}
-                          onClick={async () => {
-                            setResolvingConflictId(cf.id);
-                            try {
-                              await resolveConflict(cf.id, 'remote');
-                            } finally {
-                              setResolvingConflictId(null);
-                            }
-                          }}
-                          className="flex-1 h-9 rounded-full dp-glass-control text-[0.6875rem] font-semibold disabled:opacity-50"
-                        >
-                          Use Cloud Copy
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              <ConflictResolutionSection
+                conflicts={conflicts}
+                relatedData={{
+                  customers,
+                  products,
+                  orders,
+                  deliveries,
+                  sales,
+                  inventoryMovements,
+                  teamMembers,
+                }}
+                onResolve={resolveConflict}
+              />
             )}
           </section>
         </div>
@@ -1679,6 +1618,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <SettingsSupportCard />
         </div>
+      )}
+
+      {confirmClearMapDataOpen && (
+        <ModalSheet
+          open
+          onClose={() => {
+            if (!clearingMapData) setConfirmClearMapDataOpen(false);
+          }}
+          title="Clear Downloaded Map Data"
+          subtitle="Remove offline maps from this device"
+          size="sm"
+          footer={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={clearingMapData}
+                onClick={() => setConfirmClearMapDataOpen(false)}
+                className="min-h-[40px] px-4 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] dark:text-slate-100 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearingMapData}
+                onClick={async () => {
+                  setClearingMapData(true);
+                  try {
+                    await clearOfflineTileCache();
+                    setUploadMessage(
+                      'Downloaded map data cleared. Business records were preserved.'
+                    );
+                    setConfirmClearMapDataOpen(false);
+                  } finally {
+                    setClearingMapData(false);
+                  }
+                }}
+                className="min-h-[40px] px-4 rounded-full bg-red-700 hover:bg-red-800 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {clearingMapData && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Clear Downloaded Map Data
+              </button>
+            </div>
+          }
+        >
+          <div className="space-y-2.5 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+            <p>
+              This will remove all downloaded map data from this device to free up storage space.
+            </p>
+            <p>
+              You may need an internet connection to download these map regions again.
+            </p>
+            <p className="p-2.5 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-700/50 text-[#0F766E] dark:text-teal-200 font-medium">
+              Your business records — including customers, deliveries, sales, and saved locations — will not be affected.
+            </p>
+          </div>
+        </ModalSheet>
       )}
     </PageLayoutShell>
   );

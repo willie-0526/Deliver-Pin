@@ -82,7 +82,7 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
     <ModalSheet
       open={open}
       onClose={onClose}
-      title={`Order ${order.orderNumber}`}
+      title={`Delivery ${order.orderNumber}`}
       subtitle={`${order.customerName} · ${formatNairobiDateTime(txDate)} EAT`}
       size="lg"
       footer={
@@ -159,7 +159,7 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
         {/* Core Order Summary */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           <div className="rounded-2xl dp-metric-card p-3">
-            <p className="text-[0.625rem] font-semibold text-slate-500 dark:text-slate-400 uppercase">Order total</p>
+            <p className="text-[0.625rem] font-semibold text-slate-500 dark:text-slate-400 uppercase">Delivery total</p>
             <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100 tabular-nums mt-0.5">
               {formatMoney(order.totalMinor)}
             </p>
@@ -225,7 +225,7 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
         {/* Cancelled Info */}
         {order.status === 'cancelled' && (
           <div className="rounded-2xl bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
-            <p className="font-bold">Order cancelled</p>
+            <p className="font-bold">Delivery cancelled</p>
             {order.cancelReason && <p className="mt-0.5">{order.cancelReason}</p>}
           </div>
         )}

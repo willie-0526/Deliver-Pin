@@ -517,7 +517,7 @@ export function validateRecoveryIdentity(params: {
       ok: false,
       code: 'stale_auth',
       message:
-        'A cached sign-in session cannot be used for recovery. Please complete a fresh Google Sign-In.',
+        'A saved offline sign-in session cannot be used for recovery. Please complete a fresh Google Sign-In.',
     };
   }
   if (nowMs - authTimeMs > maxAuthAgeMs) {

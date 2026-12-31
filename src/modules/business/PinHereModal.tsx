@@ -298,7 +298,7 @@ export const PinHereModal: React.FC<PinHereModalProps> = ({ open, onClose, onSav
                       ? coordSource === 'gps'
                         ? `Fresh GPS fix${gpsFix?.accuracyMeters ? ` (±${gpsFix.accuracyMeters} m)` : ''}`
                         : coordSource === 'cached_gps'
-                          ? `Last-known cached fix (${lastKnown ? formatFixAge(lastKnown.timestamp) : 'old'})`
+                          ? `Last-known saved fix (${lastKnown ? formatFixAge(lastKnown.timestamp) : 'old'})`
                           : coordSource === 'search'
                             ? 'Selected from place search'
                             : 'Manually placed coordinates'

@@ -22,7 +22,7 @@ import { SplashScreen } from './components/SplashScreen';
 import { WorkspaceSwitcher } from './components/WorkspaceSwitcher';
 import { AppProvider, useApp, type PrimaryTab } from './core/AppContext';
 import { appNavigationManager } from './core/navigation/hierarchicalNavigation';
-import type { Customer, InvitationPreview } from './core/types';
+import type { Customer, Delivery, InvitationPreview, Order } from './core/types';
 import { CustomersView } from './modules/business/CustomersView';
 import { DeliveriesAndRouteView } from './modules/business/DeliveriesAndRouteView';
 import { HomePinHereView } from './modules/business/HomePinHereView';
@@ -38,6 +38,8 @@ import {
 import { findMandatoryActiveDeliveryForUser } from './core/deliveryWorkflow';
 import { markStartup } from './core/startupMetrics';
 import { MandatoryDeliveryExecutionModal } from './modules/deliveries/MandatoryDeliveryExecutionModal';
+import { NewDeliveryModal } from './modules/deliveries/NewDeliveryModal';
+import { WhosDeliveringModal } from './modules/deliveries/WhosDeliveringModal';
 import { BusinessOnboardingView } from './modules/onboarding/BusinessOnboardingView';
 import { InvitationAcceptView } from './modules/onboarding/InvitationAcceptView';
 import { RiderOnboardingView } from './modules/onboarding/RiderOnboardingView';
@@ -160,7 +162,11 @@ const AppShell: React.FC = () => {
     setActiveTab,
     navSnapshot,
     customers,
+    products,
     deliveries,
+    teamMembers,
+    riderAvailabilities,
+    workspaceId,
     activeBusiness,
     memberships,
     selectBusiness,
@@ -181,10 +187,15 @@ const AppShell: React.FC = () => {
     posRecoveryError,
     isOnline,
     completeGoogleRecovery,
+    saveOrder,
+    saveOrderWithDelivery,
+    saveDelivery,
+    persistDeliveryLocally,
   } = useApp();
 
   const [pinHereOpen, setPinHereOpen] = useState(false);
-  const [orderCustomer, setOrderCustomer] = useState<Customer | null>(null);
+  const [newDeliveryCustomer, setNewDeliveryCustomer] = useState<Customer | null>(null);
+  const [assignAfterNewDelivery, setAssignAfterNewDelivery] = useState<{ order: Order; delivery: Delivery } | null>(null);
   const [customerInitialSearch, setCustomerInitialSearch] = useState('');
   const [deliveriesInitialSubTab, setDeliveriesInitialSubTab] = useState<'deliveries' | 'route' | undefined>(undefined);
   const [depotModalOpen, setDepotModalOpen] = useState(false);
@@ -604,8 +615,7 @@ const AppShell: React.FC = () => {
             initialSearch={customerInitialSearch}
             onClearInitialSearch={() => setCustomerInitialSearch('')}
             onCreateOrderForCustomer={(c) => {
-              setOrderCustomer(c);
-              setActiveTab('sales');
+              setNewDeliveryCustomer(c);
             }}
           />
         );
@@ -630,8 +640,6 @@ const AppShell: React.FC = () => {
       case 'sales':
         return (
           <SalesOrdersView
-            initialCustomerForOrder={orderCustomer}
-            onClearInitialCustomer={() => setOrderCustomer(null)}
             onNavigateToDeliveries={() => setActiveTab('deliveries')}
           />
         );
@@ -973,6 +981,71 @@ const AppShell: React.FC = () => {
           </div>
         )}
       </ModalSheet>
+
+      {/* Shared New Delivery Modal opened directly from Customer Details */}
+      <NewDeliveryModal
+        open={Boolean(newDeliveryCustomer)}
+        customers={customers}
+        products={products}
+        defaultCustomer={newDeliveryCustomer}
+        onClose={() => setNewDeliveryCustomer(null)}
+        onSave={async (order, balanceDeltaMinor, delivery) => {
+          const orderPayload = { ...order, businessId: workspaceId, createdBy: user?.uid || 'local' };
+          let persistedDelivery: Delivery | null = null;
+          if (delivery) {
+            persistedDelivery = { ...delivery, businessId: workspaceId, createdBy: user?.uid || 'local' };
+            await saveOrderWithDelivery(orderPayload, persistedDelivery, balanceDeltaMinor);
+          } else {
+            await saveOrder(orderPayload, balanceDeltaMinor);
+          }
+          setNewDeliveryCustomer(null);
+          if (persistedDelivery) {
+            setAssignAfterNewDelivery({ order: orderPayload, delivery: persistedDelivery });
+          } else {
+            const msg = `Delivery ${orderPayload.orderNumber} saved.`;
+            setDeliveryToast({ text: msg, tone: 'info' });
+            window.setTimeout(() => {
+              setDeliveryToast((prev) => (prev?.text === msg ? null : prev));
+            }, 4500);
+          }
+        }}
+      />
+
+      {/* Shared "Who's delivering?" Modal chained immediately after New Delivery from Customer Details */}
+      {assignAfterNewDelivery && user && (
+        <WhosDeliveringModal
+          open
+          delivery={assignAfterNewDelivery.delivery}
+          order={assignAfterNewDelivery.order}
+          businessExpirySeconds={activeBusiness?.dispatchExpirySeconds || 60}
+          owner={{ uid: user.uid, name: user.displayName || user.email || 'Owner' }}
+          riders={teamMembers.filter(
+            (m) =>
+              m.status === 'active' &&
+              !m.removedAt &&
+              (m.role === 'rider' || (m.role === 'staff' && Boolean(m.hasRiderAccess)))
+          )}
+          riderAvailabilities={riderAvailabilities}
+          isOnline={isOnline}
+          workspaceId={workspaceId}
+          onClose={() => setAssignAfterNewDelivery(null)}
+          onPersistOffline={async (updated) => {
+            await saveDelivery(updated);
+          }}
+          onAssigned={(msg, updatedDelivery) => {
+            if (updatedDelivery && workspaceId !== 'local' && isOnline) {
+              void persistDeliveryLocally(updatedDelivery);
+            }
+            setDeliveryToast({ text: msg, tone: 'info' });
+            window.setTimeout(() => {
+              setDeliveryToast((prev) => (prev?.text === msg ? null : prev));
+            }, 4500);
+          }}
+          onStartDelivery={() => {
+            setActiveTab('deliveries');
+          }}
+        />
+      )}
 
       {/* Persisted non-dismissible Delivery Completion Gate (Arrival -> Handover -> Payment) */}
       {bootState === 'authenticated' && !posRecoveryState?.active && mandatoryDeliveryLock && (

@@ -313,7 +313,7 @@ export function useLocationPhotoSrc(
           setError(
             navigator.onLine
               ? 'Full-resolution photo could not be found in cloud storage.'
-              : 'Full-resolution photo is not cached offline yet.'
+              : 'Full-resolution photo is not downloaded offline yet.'
           );
         }
       })

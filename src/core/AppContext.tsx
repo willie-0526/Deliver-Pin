@@ -2327,8 +2327,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             deliveryId: deliveryRecord.id,
             entityRef: orderRecord.orderNumber,
             targetScreen: 'delivery_detail',
-            title: `New Order ${orderRecord.orderNumber}`,
-            body: `Order and linked delivery ${deliveryRecord.deliveryNumber} created.`,
+            title: `New Delivery ${orderRecord.orderNumber}`,
+            body: `Delivery ${deliveryRecord.deliveryNumber} created.`,
           });
         }
       }
@@ -2686,8 +2686,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             orderId: record.id,
             entityRef: record.orderNumber,
             targetScreen: 'sales_orders',
-            title: `New Order ${record.orderNumber}`,
-            body: `A new order was created for ${record.customerName}.`,
+            title: `New Delivery ${record.orderNumber}`,
+            body: `A new delivery was created for ${record.customerName}.`,
           });
         }
       }

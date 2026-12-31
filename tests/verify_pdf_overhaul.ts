@@ -61,9 +61,10 @@ function read(rel: string): string {
 // 6. Auto-open "Who's delivering?" after order creation + duplicate protection + payment classification
 {
   const salesSrc = read('src/modules/business/SalesOrdersView.tsx');
-  assert.match(salesSrc, /setAssignAfterOrder\(\{\s*order:\s*persistedOrder,\s*delivery:\s*persistedDelivery\s*\}\)/, 'New order with delivery must open Who\'s delivering? after save');
-  assert.match(salesSrc, /draftOrderIdRef/, 'CreateOrderModal must guard against duplicate orders on double tap');
-  assert.match(salesSrc, /classifySubmittedPayment/, 'CreateOrderModal initial payment must use classifySubmittedPayment');
+  const modalSrc = read('src/modules/deliveries/NewDeliveryModal.tsx');
+  assert.match(salesSrc, /setAssignAfterOrder\(\{\s*order:\s*persistedOrder,\s*delivery:\s*persistedDelivery\s*\}\)/, 'New delivery must open Who\'s delivering? after save');
+  assert.match(modalSrc, /draftOrderIdRef/, 'NewDeliveryModal must guard against duplicate records on double tap');
+  assert.match(modalSrc, /classifySubmittedPayment/, 'NewDeliveryModal initial payment must use classifySubmittedPayment');
 }
 
 // 7. Dedicated Delivery Details modal wired to Details buttons (no customer profile redirect)

@@ -454,7 +454,7 @@ export async function downloadCustomGlobalRegion(
       total: 0,
       actualSizeBytes: 0,
       cancelled: false,
-      error: 'Offline Cache API is not supported in this browser/WebView.',
+      error: 'Offline map downloads are not supported in this browser or app view.',
     };
   }
 
@@ -569,11 +569,11 @@ export async function downloadCustomGlobalRegion(
   if (cachedCount === 0 && !cancelled) {
     error = lastHttpStatus
       ? `No map tiles could be downloaded (tile server returned HTTP ${lastHttpStatus}). No false entry was saved.`
-      : 'No map tiles could be cached due to network or tile-server restrictions. No false entry was saved.';
+      : 'No map tiles could be downloaded due to network or tile-server restrictions. No false entry was saved.';
   } else if (cancelled && cachedCount > 0) {
-    error = `Download paused with ${cachedCount}/${urls.length} tiles saved. Tap Resume anytime to finish.`;
+    error = `Download paused with ${cachedCount}/${urls.length} tiles saved. Tap Download Again anytime to finish.`;
   } else if (failedCount > 0 && cachedCount < urls.length) {
-    error = `Saved ${cachedCount}/${urls.length} tiles (${failedCount} failed). Tap Resume later to download the missing tiles.`;
+    error = `Downloaded ${cachedCount}/${urls.length} tiles (${failedCount} failed). Tap Download Again later to get the missing tiles.`;
   }
 
   return {
