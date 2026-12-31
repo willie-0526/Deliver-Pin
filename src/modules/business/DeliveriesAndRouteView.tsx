@@ -202,26 +202,28 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
 
   useEffect(() => {
     const targetId = openArrivalForDeliveryId || initialDeliveryId;
-    if (targetId) {
-      const target = deliveries.find((d) => d.id === targetId);
-      if (target) {
-        if (STATUS_BUCKETS.out.includes(target.status)) setStatusTab('out');
-        else if (STATUS_BUCKETS.delivered.includes(target.status)) setStatusTab('delivered');
-        else if (STATUS_BUCKETS.failed.includes(target.status)) setStatusTab('failed');
-        else setStatusTab('pending');
-        setSearchQuery(target.deliveryNumber || target.customerName || '');
-        if (
-          openArrivalForDeliveryId &&
-          target.assignedToUid === user?.uid &&
-          target.status === 'in_progress'
-        ) {
-          setManualArrivalDelivery(target);
-        }
+    if (!targetId) return;
+    if (deliveries.length === 0) return;
+    const target = deliveries.find((d) => d.id === targetId);
+    if (target) {
+      if (STATUS_BUCKETS.out.includes(target.status)) setStatusTab('out');
+      else if (STATUS_BUCKETS.delivered.includes(target.status)) setStatusTab('delivered');
+      else if (STATUS_BUCKETS.failed.includes(target.status)) setStatusTab('failed');
+      else setStatusTab('pending');
+      setSearchQuery(target.deliveryNumber || target.customerName || '');
+      if (
+        openArrivalForDeliveryId &&
+        target.assignedToUid === user?.uid &&
+        target.status === 'in_progress'
+      ) {
+        setManualArrivalDelivery(target);
       }
-      onClearNotificationTarget?.();
+    } else {
+      setStatusMessage('Delivery record is no longer available.');
     }
+    onClearNotificationTarget?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialDeliveryId, openArrivalForDeliveryId]);
+  }, [initialDeliveryId, openArrivalForDeliveryId, deliveries.length, user?.uid]);
 
   // Foreground GPS watcher for owner/staff self-delivery (never auto-confirms arrival or completion)
   const ownerSelfTrackedDelivery = useMemo(

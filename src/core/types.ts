@@ -1048,6 +1048,7 @@ export interface OperationalNotification {
     | 'delivery_declined'
     | 'delivery_assigned'
     | 'delivery_reassigned'
+    | 'delivery_cancelled'
     | 'delivery_started'
     | 'delivery_arrived'
     | 'handover_completed'
@@ -1067,7 +1068,8 @@ export interface OperationalNotification {
     | 'reconciliation_attention'
     | 'low_stock'
     | 'invitation'
-    | 'status_change';
+    | 'status_change'
+    | 'test_notification';
   title: string;
   body: string;
   category?: NotificationCategory;

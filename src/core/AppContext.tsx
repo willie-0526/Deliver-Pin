@@ -40,9 +40,14 @@ import {
 } from './cloudService';
 import {
   clearNativeTokenOnLogout,
+  clearPendingLogoutDeviceCleanup,
   getNativeFcmToken,
   getOrCreatePushDeviceId,
+  getPendingLogoutDeviceCleanup,
+  isNativeAndroidNotificationHost,
+  markPendingLogoutDeviceCleanup,
   normalizeNotificationPreferences,
+  refreshNativeFcmToken,
   syncNotificationPreferencesToHost,
 } from './notifications';
 import { applyHistoricalCostAdjustment } from './financials';
@@ -351,6 +356,11 @@ interface AppContextValue {
   }) => Promise<boolean>;
   completeGoogleRecovery: () => Promise<boolean>;
   linkGoogleAccountForPosSecurity: () => Promise<{ ok: boolean; message: string }>;
+  pushRegistrationState: {
+    active: boolean;
+    lastRegisteredAt: number | null;
+    lastError: string | null;
+  };
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -431,6 +441,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [authInviteOpen, setAuthInviteOpen] = useState(false);
   const [authInviteCustomerName, setAuthInviteCustomerName] = useState<string | undefined>(undefined);
   const [pendingMigrationCount, setPendingMigrationCount] = useState(0);
+  const [pushRegistrationState, setPushRegistrationState] = useState<{
+    active: boolean;
+    lastRegisteredAt: number | null;
+    lastError: string | null;
+  }>({ active: false, lastRegisteredAt: null, lastError: null });
 
   const prevOnlineRef = useRef<boolean>(isOnline);
   const bootCompleteRef = useRef(false);
@@ -1447,9 +1462,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const signOutUser = useCallback(async () => {
     const currentUid = auth.currentUser?.uid || user?.uid;
+    const deviceId = getOrCreatePushDeviceId();
     if (currentUid) {
-      await deactivateDevicePushToken(currentUid, getOrCreatePushDeviceId()).catch(() => undefined);
+      const deactivated = await deactivateDevicePushToken(currentUid, deviceId).catch(() => false);
+      if (!deactivated) {
+        markPendingLogoutDeviceCleanup(currentUid, deviceId);
+      } else {
+        clearPendingLogoutDeviceCleanup();
+      }
     }
+    setPushRegistrationState({ active: false, lastRegisteredAt: null, lastError: null });
     clearNativeTokenOnLogout();
     await localDb.clearSessionContext();
     await localDb.saveSettings({ lastActiveBusinessId: null });
@@ -3614,18 +3636,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Register/refresh native Android FCM device token for the verified signed-in user
   useEffect(() => {
-    if (!user?.uid || !isOnline || bootState !== 'authenticated') return;
-    const token = getNativeFcmToken();
-    if (!token) return;
+    if (!isOnline) return;
+    const pendingCleanup = getPendingLogoutDeviceCleanup();
+    if (pendingCleanup && (!user?.uid || pendingCleanup.uid === user.uid)) {
+      void deactivateDevicePushToken(pendingCleanup.uid, pendingCleanup.deviceId).then((ok) => {
+        if (ok) clearPendingLogoutDeviceCleanup();
+      });
+    }
+    if (!user?.uid || bootState !== 'authenticated') return;
+
+    let cancelled = false;
+    const deviceId = getOrCreatePushDeviceId();
+    const isAndroidHost = isNativeAndroidNotificationHost();
     const activeBizIds = memberships
       .filter((m) => m.status === 'active' && !m.removedAt)
       .map((m) => m.businessId);
-    void registerDevicePushToken(user.uid, {
-      deviceId: getOrCreatePushDeviceId(),
-      token,
-      platform: 'android',
-      businessIds: activeBizIds,
-    });
+
+    const syncToken = async () => {
+      const token = getNativeFcmToken();
+      if (!token) {
+        if (isAndroidHost) {
+          refreshNativeFcmToken();
+        }
+        return;
+      }
+      const res = await registerDevicePushToken(user.uid, {
+        deviceId,
+        token,
+        platform: isAndroidHost ? 'android' : 'web',
+        businessIds: activeBizIds,
+      });
+      if (cancelled) return;
+      if (res.ok) {
+        setPushRegistrationState({
+          active: true,
+          lastRegisteredAt: res.registeredAt ?? Date.now(),
+          lastError: null,
+        });
+      } else {
+        setPushRegistrationState((prev) => ({
+          ...prev,
+          active: false,
+          lastError: res.error || 'token_registration_failed',
+        }));
+      }
+    };
+
+    void syncToken();
+    const onTokenEvent = () => {
+      void syncToken();
+    };
+    const onPermissionEvent = () => {
+      void syncToken();
+    };
+    window.addEventListener('deliverpin:fcm-token', onTokenEvent);
+    window.addEventListener('deliverpin:notification-permission', onPermissionEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('deliverpin:fcm-token', onTokenEvent);
+      window.removeEventListener('deliverpin:notification-permission', onPermissionEvent);
+    };
   }, [user?.uid, isOnline, bootState, memberships]);
 
   const updateSettings = useCallback(async (partial: Partial<AppSettings>) => {
@@ -3808,6 +3878,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         triggerPosSecurityEscalation,
         completeGoogleRecovery,
         linkGoogleAccountForPosSecurity,
+        pushRegistrationState,
       }}
     >
       {children}

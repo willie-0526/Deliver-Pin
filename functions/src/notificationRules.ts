@@ -1,6 +1,6 @@
 /**
  * Pure, testable server-side notification routing, authorization, deduplication,
- * and lock-screen redaction rules for DeliverPin Cloud Functions.
+ * retry classification, and lock-screen redaction rules for DeliverPin Cloud Functions.
  */
 
 export type ServerNotificationEventType =
@@ -13,6 +13,7 @@ export type ServerNotificationEventType =
   | 'delivery_offered'
   | 'delivery_assigned'
   | 'delivery_reassigned'
+  | 'delivery_cancelled'
   | 'delivery_accepted'
   | 'delivery_declined'
   | 'delivery_started'
@@ -30,7 +31,8 @@ export type ServerNotificationEventType =
   | 'reconciliation_attention'
   | 'low_stock'
   | 'invitation'
-  | 'status_change';
+  | 'status_change'
+  | 'test_notification';
 
 export type ServerNotificationCategory =
   | 'new_orders'
@@ -125,6 +127,13 @@ export const CATEGORY_CHANNEL_MAP: Record<ServerNotificationCategory, string> = 
   low_stock_alerts: 'dp_low_stock',
 };
 
+export const HIGH_PRIORITY_CHANNELS = new Set([
+  'dp_arrival_alerts',
+  'dp_delivery_assignments',
+  'dp_orders',
+  'dp_reconciliation',
+]);
+
 export function mapEventToCategory(type: ServerNotificationEventType): ServerNotificationCategory {
   switch (type) {
     case 'new_order':
@@ -135,6 +144,7 @@ export function mapEventToCategory(type: ServerNotificationEventType): ServerNot
     case 'delivery_offered':
     case 'delivery_assigned':
     case 'delivery_reassigned':
+    case 'delivery_cancelled':
       return 'delivery_assignments';
     case 'delivery_accepted':
     case 'delivery_declined':
@@ -161,6 +171,7 @@ export function mapEventToCategory(type: ServerNotificationEventType): ServerNot
     case 'order_cancelled':
     case 'invitation':
     case 'status_change':
+    case 'test_notification':
     default:
       return 'business_activity';
   }
@@ -169,12 +180,15 @@ export function mapEventToCategory(type: ServerNotificationEventType): ServerNot
 export function mapEventToTargetScreen(event: ServerNotificationEvent): string {
   if (event.targetScreen) return event.targetScreen;
   switch (event.type) {
+    case 'test_notification':
+      return 'account_notifications';
     case 'delivery_arrived':
       return 'delivery_arrival';
     case 'delivery_request':
     case 'delivery_offered':
     case 'delivery_assigned':
     case 'delivery_reassigned':
+    case 'delivery_cancelled':
     case 'delivery_accepted':
     case 'delivery_declined':
     case 'delivery_started':
@@ -261,10 +275,11 @@ function isMemberAuthorizedForEvent(
       case 'handover_failed':
         return isAssignee || isExplicitTarget;
       case 'delivery_reassigned':
-        return isAssignee || isPreviousAssignee || isExplicitTarget;
+      case 'delivery_cancelled':
       case 'order_cancelled':
-        return isAssignee || isExplicitTarget;
+        return isAssignee || isPreviousAssignee || isExplicitTarget;
       case 'invitation':
+      case 'test_notification':
         return isExplicitTarget;
       default:
         // Riders never receive business financial, reconciliation, order creation, or low-stock pushes
@@ -284,6 +299,7 @@ function isMemberAuthorizedForEvent(
       return Boolean(isExplicitTarget && (member.hasRiderAccess || p.canManageDeliveries));
     case 'delivery_assigned':
     case 'delivery_reassigned':
+    case 'delivery_cancelled':
     case 'delivery_accepted':
     case 'delivery_declined':
     case 'delivery_started':
@@ -318,6 +334,7 @@ function isMemberAuthorizedForEvent(
       return Boolean(p.canManageInventory || p.canManageProducts);
     case 'invitation':
     case 'status_change':
+    case 'test_notification':
       return isExplicitTarget;
     default:
       return false;
@@ -326,30 +343,51 @@ function isMemberAuthorizedForEvent(
 
 /**
  * Computes the exact set of active, authorized recipient UIDs for a business event,
- * respecting business isolation, actor exclusion, role/permissions, and user preferences.
+ * respecting business isolation, actor exclusion, role/permissions, external rider offers,
+ * and user preferences.
  */
 export function resolveAuthorizedRecipients(
   event: ServerNotificationEvent,
   members: ServerMember[],
-  preferencesByUid: Record<string, ServerNotificationPreferences | undefined>
+  preferencesByUid: Record<string, ServerNotificationPreferences | undefined>,
+  verifiedExternalTargetUids?: Set<string>
 ): string[] {
   const category = mapEventToCategory(event.type);
   const recipients = new Set<string>();
 
   for (const member of members) {
     if (!member.uid) continue;
-    // Do not push back to the user who initiated the action unless explicitly targeted (e.g. arrival self-alert)
-    if (member.uid === event.actorUid && event.type !== 'delivery_arrived') {
+    // Do not push back to the user who initiated the action unless it is a self-alert
+    if (
+      member.uid === event.actorUid &&
+      event.type !== 'delivery_arrived' &&
+      event.type !== 'test_notification'
+    ) {
       continue;
     }
     if (!isMemberAuthorizedForEvent(member, event)) {
       continue;
     }
     const prefs = preferencesByUid[member.uid];
-    if (prefs && prefs[category] === false) {
+    if (event.type !== 'test_notification' && prefs && prefs[category] === false) {
       continue;
     }
     recipients.add(member.uid);
+  }
+
+  // External independent riders are NOT business members; allow explicit offer/cancellation targets
+  // strictly when the caller validated them against an actual deliveryOffers document.
+  if (
+    verifiedExternalTargetUids &&
+    (event.type === 'delivery_offered' || event.type === 'delivery_cancelled')
+  ) {
+    for (const uid of verifiedExternalTargetUids) {
+      if (!uid || uid === event.actorUid) continue;
+      if (event.targetUids && !event.targetUids.includes(uid)) continue;
+      const prefs = preferencesByUid[uid];
+      if (prefs && prefs[category] === false) continue;
+      recipients.add(uid);
+    }
   }
 
   return Array.from(recipients);
@@ -375,6 +413,11 @@ export function buildRedactedPushPayload(event: ServerNotificationEvent): Redact
     low_stock_alerts: 'DeliverPin Inventory Alert',
   };
 
+  const defaultBody =
+    event.type === 'delivery_arrived'
+      ? 'You have arrived. Tap to confirm arrival.'
+      : `Open DeliverPin for details${refSuffix}.`;
+
   return {
     channelId,
     category,
@@ -382,9 +425,14 @@ export function buildRedactedPushPayload(event: ServerNotificationEvent): Redact
     businessId: event.businessId,
     dedupeKey,
     title: redactPushText(event.title).slice(0, 70),
-    body: redactPushText(event.body || `Open DeliverPin for details${refSuffix}.`),
-    publicTitle: publicTitleMap[category],
-    publicBody: 'Open DeliverPin to view details.',
+    body: redactPushText(
+      event.type === 'delivery_arrived' ? 'You have arrived. Tap to confirm arrival.' : event.body || defaultBody
+    ),
+    publicTitle: event.type === 'test_notification' ? 'DeliverPin Test Notification' : publicTitleMap[category],
+    publicBody:
+      event.type === 'delivery_arrived'
+        ? 'You have arrived. Tap to confirm arrival.'
+        : 'Open DeliverPin to view details.',
     targetScreen: mapEventToTargetScreen(event),
     deliveryId: event.deliveryId || '',
     orderId: event.orderId || '',
@@ -400,4 +448,35 @@ export function isInvalidFcmTokenError(code?: string | null): boolean {
     code === 'messaging/invalid-registration-token' ||
     code === 'registration-token-not-registered'
   );
+}
+
+export function isTransientFcmError(code?: string | null): boolean {
+  return (
+    code === 'messaging/internal-error' ||
+    code === 'messaging/server-unavailable' ||
+    code === 'messaging/quota-exceeded' ||
+    code === 'messaging/unknown-error' ||
+    code === 'messaging/message-rate-exceeded' ||
+    code === 'messaging/device-message-rate-exceeded' ||
+    code === 'internal-error' ||
+    code === 'server-unavailable'
+  );
+}
+
+export const STALE_PROCESSING_CLAIM_MS = 2 * 60 * 1000;
+export const MAX_DISPATCH_ATTEMPTS = 5;
+
+export function canClaimDeliveryAttempt(
+  existing: { status?: string; createdAt?: number; lastAttemptAt?: number; attemptCount?: number } | null | undefined,
+  nowMs: number
+): boolean {
+  if (!existing) return true;
+  const attempts = typeof existing.attemptCount === 'number' ? existing.attemptCount : 1;
+  if (attempts >= MAX_DISPATCH_ATTEMPTS) return false;
+  if (existing.status === 'retryable_failure') return true;
+  if (existing.status === 'processing') {
+    const startedAt = existing.lastAttemptAt || existing.createdAt || 0;
+    return nowMs - startedAt >= STALE_PROCESSING_CLAIM_MS;
+  }
+  return false;
 }

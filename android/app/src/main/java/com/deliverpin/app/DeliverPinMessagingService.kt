@@ -7,18 +7,18 @@ import org.json.JSONObject
 
 /**
  * Firebase Cloud Messaging service for DeliverPin Android push notifications.
- * Receives data messages so lock-screen privacy, deduplication, channels,
- * and sound/vibration preferences are consistently enforced locally.
+ * Receives data messages in both foreground and background so lock-screen privacy,
+ * deduplication, channels, and sound/vibration preferences are consistently enforced locally.
+ * Never logs raw FCM tokens or sensitive customer PII.
  */
 class DeliverPinMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
         DeliverPinNotificationHelper.saveFcmToken(applicationContext, token)
-        // Broadcast token refresh internally to MainActivity if running
+        // Notify MainActivity internally (without embedding the raw token in logs or WebView events)
         val intent = Intent(ACTION_FCM_TOKEN_REFRESH).apply {
             setPackage(packageName)
-            putExtra(EXTRA_FCM_TOKEN, token)
         }
         sendBroadcast(intent)
     }
@@ -26,6 +26,9 @@ class DeliverPinMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
         val data = message.data
+        val eventType = data["type"] ?: "status_change"
+        DeliverPinNotificationHelper.recordNotificationReceived(applicationContext, eventType)
+
         val channelId = data["channelId"] ?: DeliverPinNotificationHelper.CHANNEL_BUSINESS_ACTIVITY
         val dedupeKey = data["dedupeKey"] ?: message.messageId ?: ""
         val title = data["title"] ?: message.notification?.title ?: "DeliverPin Update"
@@ -35,7 +38,7 @@ class DeliverPinMessagingService : FirebaseMessagingService() {
 
         // Build clean navigation payload strictly from known non-sensitive routing fields
         val payload = JSONObject().apply {
-            put("type", data["type"] ?: "status_change")
+            put("type", eventType)
             put("businessId", data["businessId"] ?: "")
             data["category"]?.let { put("category", it) }
             data["targetScreen"]?.let { put("targetScreen", it) }
@@ -61,6 +64,5 @@ class DeliverPinMessagingService : FirebaseMessagingService() {
 
     companion object {
         const val ACTION_FCM_TOKEN_REFRESH = "com.deliverpin.app.ACTION_FCM_TOKEN_REFRESH"
-        const val EXTRA_FCM_TOKEN = "fcm_token"
     }
 }

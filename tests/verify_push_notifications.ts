@@ -37,9 +37,13 @@ import {
 import {
   buildDeterministicDedupeKey,
   buildRedactedPushPayload,
+  canClaimDeliveryAttempt,
   isInvalidFcmTokenError,
+  isTransientFcmError,
+  MAX_DISPATCH_ATTEMPTS,
   redactPushText,
   resolveAuthorizedRecipients,
+  STALE_PROCESSING_CLAIM_MS,
   type ServerMember,
   type ServerNotificationEvent,
 } from '../functions/src/notificationRules';
@@ -495,13 +499,200 @@ check('Delivery screens remove separate Navigate button and gate Record Sale on 
 });
 
 // 9. Local Firestore rules hardening contract (NOT deployed)
-check('Firestore rules protect push tokens, preferences, notificationEvents, and delivery ledger', () => {
+check('Firestore rules protect push tokens, preferences, notificationStatus, notificationEvents, and delivery ledger', () => {
   const rules = readRepo('firestore.rules');
   assert.match(rules, /match \/devices\/\{deviceId\}/);
   assert.match(rules, /match \/preferences\/\{prefId\}/);
+  assert.match(rules, /match \/notificationStatus\/\{statusId\}/);
+  assert.match(rules, /statusId == 'current'/);
   assert.match(rules, /match \/notificationEvents\/\{eventId\}/);
+  assert.match(rules, /'delivery_cancelled'/);
   assert.match(rules, /match \/notificationDeliveries\/\{deliveryId\}/);
   assert.match(rules, /allow get, list: if false;[\s\S]*incoming\(\)\.actorUid == request\.auth\.uid/);
+});
+
+// 10. Audit fixes: external rider routing, stale claims, transient retries, exact arrival wording, test_notification
+check('Audit fixes cover delivery_cancelled, verified external riders, stale claims, retries, and exact arrival wording', () => {
+  const now = Date.now();
+  const members: ServerMember[] = [
+    { uid: 'owner_a', businessId: 'biz_a', role: 'owner', status: 'active' },
+    { uid: 'rider_internal', businessId: 'biz_a', role: 'rider', status: 'active' },
+  ];
+
+  // Unverified external rider MUST be dropped
+  const unverifiedOffer = resolveAuthorizedRecipients(
+    {
+      id: 'off_1',
+      businessId: 'biz_a',
+      actorUid: 'owner_a',
+      type: 'delivery_offered',
+      title: 'Offer',
+      body: 'New delivery offer',
+      targetUids: ['ext_rider_99'],
+      createdAt: now,
+    },
+    members,
+    {},
+    new Set()
+  );
+  assert.deepEqual(unverifiedOffer, []);
+
+  // Verified external rider (confirmed via deliveryOffers) MUST receive offer
+  const verifiedOffer = resolveAuthorizedRecipients(
+    {
+      id: 'off_2',
+      businessId: 'biz_a',
+      actorUid: 'owner_a',
+      type: 'delivery_offered',
+      title: 'Offer',
+      body: 'New delivery offer',
+      targetUids: ['ext_rider_99'],
+      createdAt: now,
+    },
+    members,
+    {},
+    new Set(['ext_rider_99'])
+  );
+  assert.deepEqual(verifiedOffer, ['ext_rider_99']);
+
+  // delivery_cancelled notifies assigned internal & verified external rider
+  const cancelledRecipients = resolveAuthorizedRecipients(
+    {
+      id: 'can_1',
+      businessId: 'biz_a',
+      actorUid: 'owner_a',
+      type: 'delivery_cancelled',
+      title: 'Cancelled',
+      body: 'Delivery cancelled',
+      assignedToUid: 'rider_internal',
+      targetUids: ['ext_rider_99'],
+      createdAt: now,
+    },
+    members,
+    {},
+    new Set(['ext_rider_99'])
+  );
+  assert.deepEqual(cancelledRecipients.sort(), ['ext_rider_99', 'rider_internal']);
+
+  // Exact arrival wording
+  const arrivalPayload = buildRedactedPushPayload({
+    id: 'arr_1',
+    businessId: 'biz_a',
+    actorUid: 'rider_internal',
+    type: 'delivery_arrived',
+    title: 'Arrived',
+    body: 'Call 0712345678',
+    deliveryId: 'd1',
+    createdAt: now,
+  });
+  assert.equal(arrivalPayload.body, 'You have arrived. Tap to confirm arrival.');
+  assert.equal(arrivalPayload.channelId, 'dp_arrival_alerts');
+
+  // Stale claim recovery & attempt caps
+  assert.equal(canClaimDeliveryAttempt(null, now), true);
+  assert.equal(canClaimDeliveryAttempt({ status: 'accepted_by_fcm', attemptCount: 1 }, now), false);
+  assert.equal(canClaimDeliveryAttempt({ status: 'processing', lastAttemptAt: now - 10_000, attemptCount: 1 }, now), false);
+  assert.equal(
+    canClaimDeliveryAttempt({ status: 'processing', lastAttemptAt: now - STALE_PROCESSING_CLAIM_MS - 1_000, attemptCount: 1 }, now),
+    true
+  );
+  assert.equal(
+    canClaimDeliveryAttempt({ status: 'retryable_failure', attemptCount: MAX_DISPATCH_ATTEMPTS }, now),
+    false
+  );
+  assert.equal(canClaimDeliveryAttempt({ status: 'retryable_failure', attemptCount: 2 }, now), true);
+
+  // Transient error classification
+  assert.equal(isTransientFcmError('messaging/server-unavailable'), true);
+  assert.equal(isTransientFcmError('messaging/internal-error'), true);
+  assert.equal(isTransientFcmError('messaging/quota-exceeded'), true);
+  assert.equal(isTransientFcmError('messaging/invalid-registration-token'), false);
+
+  // test_notification parses without businessId and routes to diagnostics screen
+  const testParsed = parseNotificationPayload({ type: 'test_notification', dedupeKey: 'test_123' });
+  assert.ok(testParsed);
+  const testRoute = resolveNotificationRoute(testParsed!, {
+    isAuthenticated: true,
+    memberships: [makeMembership({ businessId: 'biz_a', uid: 'u1', role: 'rider' })],
+    activeBusinessId: 'biz_a',
+  });
+  assert.equal(testRoute.allowed, true);
+  assert.equal(testRoute.subRoute, 'account:settings:notifications');
+});
+
+// 11. Android icon, active token fetch, BroadcastReceiver, and no raw token leakage
+check('Android assets and bridge fetch tokens safely without leaking raw FCM tokens', () => {
+  const iconXml = readRepo('android/app/src/main/res/drawable/ic_stat_deliverpin.xml');
+  const colorsXml = readRepo('android/app/src/main/res/values/colors.xml');
+  const manifest = readRepo('android/app/src/main/AndroidManifest.xml');
+  const helper = readRepo('android/app/src/main/java/com/deliverpin/app/DeliverPinNotificationHelper.kt');
+  const service = readRepo('android/app/src/main/java/com/deliverpin/app/DeliverPinMessagingService.kt');
+  const mainKt = readRepo('android/app/src/main/java/com/deliverpin/app/MainActivity.kt');
+
+  assert.match(iconXml, /android:fillColor="#FF(?:FFFF){1,1}(?:FF)?"/);
+  assert.match(colorsXml, /dp_notification_accent/);
+  assert.match(manifest, /@drawable\/ic_stat_deliverpin/);
+  assert.match(manifest, /@color\/dp_notification_accent/);
+
+  assert.match(helper, /R\.drawable\.ic_stat_deliverpin/);
+  assert.match(helper, /isFirebaseConfigured/);
+  assert.match(helper, /clearFcmTokenOnLogout/);
+  assert.match(helper, /getDiagnosticsJson/);
+  assert.match(helper, /notif_permission_requested/);
+
+  assert.doesNotMatch(service, /putExtra\(EXTRA_FCM_TOKEN/);
+  assert.match(mainKt, /fetchCurrentFcmToken/);
+  assert.match(mainKt, /FirebaseMessaging\.getInstance\(\)\.token/);
+  assert.match(mainKt, /RECEIVER_NOT_EXPORTED/);
+  assert.match(mainKt, /hasFcmToken/);
+  assert.match(mainKt, /refreshFcmToken/);
+  assert.match(mainKt, /getNotificationDiagnostics/);
+  assert.match(mainKt, /lastHandledNotificationDedupeKey/);
+  assert.doesNotMatch(mainKt, /deliverpin:fcm-token.*token:\s*'/);
+});
+
+// 12. Web/Functions wiring: missing emissions fixed, cold-start safe, diagnostic screen, real test push
+check('CloudService, Functions, App, DeliveriesAndRouteView, and SettingsView satisfy audit fixes', () => {
+  const cloud = readRepo('src/core/cloudService.ts');
+  const fnIndex = readRepo('functions/src/index.ts');
+  const appTsx = readRepo('src/App.tsx');
+  const bizDeliv = readRepo('src/modules/business/DeliveriesAndRouteView.tsx');
+  const settings = readRepo('src/modules/settings/SettingsView.tsx');
+  const appCtx = readRepo('src/core/AppContext.tsx');
+
+  // CloudService triggers & callable
+  assert.match(cloud, /type:\s*'delivery_accepted'/);
+  assert.match(cloud, /type:\s*'delivery_cancelled'/);
+  assert.match(cloud, /requestServerTestPushNotification/);
+  assert.match(cloud, /sendTestPushNotification/);
+  assert.match(cloud, /reconcile_req_/);
+
+  // Functions config & callable
+  assert.match(fnIndex, /ai-studio-e88b2422-6418-4160-a2df-1551036dab25/);
+  assert.match(fnIndex, /europe-west2/);
+  assert.match(fnIndex, /export const sendTestPushNotification = onCall/);
+  assert.match(fnIndex, /canClaimDeliveryAttempt/);
+  assert.match(fnIndex, /notificationStatus/);
+
+  // AppContext token sync & offline logout cleanup
+  assert.match(appCtx, /deliverpin:fcm-token/);
+  assert.match(appCtx, /markPendingLogoutDeviceCleanup/);
+  assert.match(appCtx, /pushRegistrationState/);
+
+  // App.tsx tap dedupe & replaceSameLevel
+  assert.match(appTsx, /processedNotifTapKeysRef/);
+  assert.match(appTsx, /replaceSameLevel:\s*true/);
+
+  // DeliveriesAndRouteView cold-start guard
+  assert.match(bizDeliv, /if \(deliveries\.length === 0\) return;/);
+  assert.match(bizDeliv, /\[initialDeliveryId, openArrivalForDeliveryId, deliveries\.length, user\?\.uid\]/);
+
+  // SettingsView Diagnostic screen & honest GPS foreground notice
+  assert.match(settings, /Push notification diagnostics/);
+  assert.match(settings, /Send Test Notification/);
+  assert.match(settings, /requestServerTestPushNotification/);
+  assert.match(settings, /foreground/);
+  assert.match(settings, /Device tokens are never shown/);
 });
 
 console.log(`\nPush Notification Suite: ${passed} passed, ${failed} failed.`);

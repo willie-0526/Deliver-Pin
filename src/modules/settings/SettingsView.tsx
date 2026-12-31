@@ -15,7 +15,9 @@ import {
   MessageCircle,
   Monitor,
   Moon,
+  RefreshCw,
   RotateCcw,
+  Send,
   Shield,
   SlidersHorizontal,
   Store,
@@ -41,7 +43,14 @@ import {
   isSettingsRoute,
   type RouteId,
 } from '../../core/navigation/hierarchicalNavigation';
-import { updateBusinessDispatchExpiry } from '../../core/cloudService';
+import {
+  fetchUserDeviceRegistrationState,
+  fetchUserNotificationStatus,
+  requestServerTestPushNotification,
+  updateBusinessDispatchExpiry,
+  type ServerNotificationStatusSummary,
+  type ServerTestPushResult,
+} from '../../core/cloudService';
 import { clearOfflineTileCache } from '../../core/offlineMaps';
 import { formatCoords, getAvailableWhatsAppApps } from '../../core/phone';
 import {
@@ -56,14 +65,19 @@ import {
 } from '../../core/posSecurity/posAccessService';
 import { TEXT_SIZE_OPTIONS, normalizeTextSize } from '../../core/theme';
 import {
+  getNativeNotificationDiagnostics,
   getNotificationPermissionState,
+  getOrCreatePushDeviceId,
   getVisibleNotificationCategories,
+  hasNativeFcmToken,
   isNativeAndroidNotificationHost,
   NOTIFICATION_CATEGORY_META,
   normalizeNotificationPreferences,
   openNotificationSettings,
+  refreshNativeFcmToken,
   requestNotificationPermission,
   syncNotificationPreferencesToHost,
+  type NativeNotificationDiagnostics,
   type NotificationPermissionState,
 } from '../../core/notifications';
 import { usePWAInstall } from '../../core/usePWAInstall';
@@ -211,6 +225,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     hasLinkedGoogleAccount,
     linkGoogleAccountForPosSecurity,
     clearPosReverifyRequired,
+    pushRegistrationState,
   } = useApp();
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -263,6 +278,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [notifBusy, setNotifBusy] = useState(false);
   const [notifMessage, setNotifMessage] = useState<string | null>(null);
+  const [notifDiagnostics, setNotifDiagnostics] = useState<NativeNotificationDiagnostics | null>(null);
+  const [serverNotifStatus, setServerNotifStatus] = useState<ServerNotificationStatusSummary | null>(null);
+  const [deviceRegState, setDeviceRegState] = useState<{
+    active: boolean;
+    platform: string | null;
+    updatedAt: number | null;
+    error: string | null;
+  } | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [testPushBusy, setTestPushBusy] = useState(false);
+  const [testPushResult, setTestPushResult] = useState<ServerTestPushResult | null>(null);
   const isAndroidHost = isNativeAndroidNotificationHost();
   const notifPrefs = normalizeNotificationPreferences(
     settings?.notificationPreferences,
@@ -274,17 +300,89 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     activeMembership?.hasRiderAccess
   );
 
+  const loadNotificationDiagnostics = React.useCallback(async () => {
+    setNotifPermission(getNotificationPermissionState());
+    setNotifDiagnostics(getNativeNotificationDiagnostics());
+    if (!user?.uid || !isOnline) return;
+    setDiagLoading(true);
+    try {
+      const deviceId = getOrCreatePushDeviceId();
+      const [statusSummary, regState] = await Promise.all([
+        fetchUserNotificationStatus(user.uid),
+        fetchUserDeviceRegistrationState(user.uid, deviceId),
+      ]);
+      setServerNotifStatus(statusSummary);
+      setDeviceRegState(
+        regState
+          ? {
+              active: regState.active,
+              platform: regState.platform,
+              updatedAt: regState.updatedAt,
+              error: null,
+            }
+          : null
+      );
+    } finally {
+      setDiagLoading(false);
+    }
+  }, [user?.uid, isOnline]);
+
   useEffect(() => {
     if (category !== 'notifications') return;
-    const refresh = () => setNotifPermission(getNotificationPermissionState());
+    const refresh = () => {
+      void loadNotificationDiagnostics();
+    };
     refresh();
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('deliverpin:notification-permission', refresh);
+    window.addEventListener('deliverpin:fcm-token', refresh);
     return () => {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('deliverpin:notification-permission', refresh);
+      window.removeEventListener('deliverpin:fcm-token', refresh);
     };
-  }, [category]);
+  }, [category, loadNotificationDiagnostics]);
+
+  const handleSendTestPush = async () => {
+    if (!user?.uid) {
+      setTestPushResult({
+        ok: false,
+        status: 'unavailable',
+        acceptedCount: 0,
+        rejectedCount: 0,
+        errorCode: 'unauthenticated',
+        message: 'Sign in with your DeliverPin account before sending a server test notification.',
+        attemptedAt: Date.now(),
+      });
+      return;
+    }
+    if (!isOnline) {
+      setTestPushResult({
+        ok: false,
+        status: 'unavailable',
+        acceptedCount: 0,
+        rejectedCount: 0,
+        errorCode: 'offline',
+        message: 'You are offline. Reconnect to request a server test notification.',
+        attemptedAt: Date.now(),
+      });
+      return;
+    }
+    setTestPushBusy(true);
+    setTestPushResult(null);
+    try {
+      const result = await requestServerTestPushNotification({
+        deviceId: getOrCreatePushDeviceId(),
+        businessId: activeBusiness?.id,
+      });
+      setTestPushResult(result);
+      void loadNotificationDiagnostics();
+    } finally {
+      setTestPushBusy(false);
+    }
+  };
 
   const handleRequestNotifications = async () => {
     setNotifBusy(true);
@@ -806,8 +904,181 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </section>
 
-          <section className="rounded-[24px] dp-glass-regular p-4 text-[0.6875rem] text-slate-600 dark:text-slate-300 leading-relaxed">
-            In-app bell notifications and local arrival alerts work right away. Background Android push alerts when the app is closed activate once Firebase Cloud Messaging (<code className="font-mono">google-services.json</code>) and the server notification worker are deployed for your Firebase project.
+          {/* Notification Diagnostics & real server test push */}
+          <section className="rounded-[24px] dp-glass-regular p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">
+                  Push notification diagnostics
+                </h2>
+                <p className="text-[0.6875rem] text-slate-600 dark:text-slate-300 mt-0.5">
+                  Live registration and delivery status for this device. Device tokens are never shown.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={diagLoading}
+                onClick={() => {
+                  if (isAndroidHost && !hasNativeFcmToken()) {
+                    refreshNativeFcmToken();
+                  }
+                  void loadNotificationDiagnostics();
+                }}
+                className="px-3 min-h-[34px] rounded-full dp-glass-navy-cta text-[0.6875rem] font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${diagLoading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
+
+            {notifDiagnostics?.lastTokenError === 'firebase_not_configured' && (
+              <div className="rounded-2xl border border-amber-300/70 bg-amber-50/80 dark:bg-amber-950/30 dark:border-amber-700/60 p-3 text-[0.6875rem] text-amber-900 dark:text-amber-200">
+                Firebase Messaging is not configured in this Android build (<code className="font-mono">google-services.json</code> is missing). Add your Firebase configuration file to enable background push notifications.
+              </div>
+            )}
+
+            <dl className="divide-y divide-slate-200/70 dark:divide-slate-700/60 text-[0.6875rem]">
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-300 font-medium">Permission status</dt>
+                <dd className="font-bold text-[#0A1C3F] dark:text-slate-100">
+                  {notifPermission === 'granted'
+                    ? 'Enabled'
+                    : notifPermission === 'denied'
+                      ? 'Disabled'
+                      : notifPermission === 'prompt'
+                        ? 'Not requested'
+                        : 'In-app only'}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-300 font-medium">FCM registration</dt>
+                <dd className="font-bold text-[#0A1C3F] dark:text-slate-100">
+                  {notifDiagnostics?.lastTokenError === 'firebase_not_configured'
+                    ? 'Not configured'
+                    : hasNativeFcmToken() || notifDiagnostics?.hasFcmToken
+                      ? 'Registered on device'
+                      : 'Not registered'}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-300 font-medium">Server device record</dt>
+                <dd className="font-bold text-[#0A1C3F] dark:text-slate-100">
+                  {!user?.uid
+                    ? 'Sign in required'
+                    : deviceRegState?.active || pushRegistrationState.active
+                      ? 'Active'
+                      : 'Inactive'}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-300 font-medium">Last token upload</dt>
+                <dd className="font-semibold text-[#0A1C3F] dark:text-slate-100 text-right">
+                  {(() => {
+                    const ts = deviceRegState?.updatedAt || pushRegistrationState.lastRegisteredAt || notifDiagnostics?.lastTokenSavedAt;
+                    return ts ? new Date(ts).toLocaleString() : 'Never';
+                  })()}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-300 font-medium">Last notification event</dt>
+                <dd className="font-semibold text-[#0A1C3F] dark:text-slate-100 text-right">
+                  {serverNotifStatus?.lastEventType
+                    ? `${serverNotifStatus.lastEventType.replace(/_/g, ' ')}${
+                        serverNotifStatus.lastEventAt
+                          ? ` (${new Date(serverNotifStatus.lastEventAt).toLocaleString()})`
+                          : ''
+                      }`
+                    : notifDiagnostics?.lastEventType
+                      ? `${notifDiagnostics.lastEventType.replace(/_/g, ' ')}${
+                          notifDiagnostics.lastReceivedAt
+                            ? ` (${new Date(notifDiagnostics.lastReceivedAt).toLocaleString()})`
+                            : ''
+                        }`
+                      : 'None recorded'}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-300 font-medium">Last dispatch attempt</dt>
+                <dd className="font-semibold text-[#0A1C3F] dark:text-slate-100 text-right">
+                  {serverNotifStatus?.lastDispatchStatus
+                    ? `${serverNotifStatus.lastDispatchStatus.replace(/_/g, ' ')}${
+                        serverNotifStatus.lastDispatchAttemptAt
+                          ? ` (${new Date(serverNotifStatus.lastDispatchAttemptAt).toLocaleString()})`
+                          : ''
+                      }`
+                    : 'No server attempt yet'}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt className="text-slate-600 dark:text-slate-300 font-medium">Last Android display</dt>
+                <dd className="font-semibold text-[#0A1C3F] dark:text-slate-100 text-right">
+                  {notifDiagnostics?.lastDisplayedAt
+                    ? new Date(notifDiagnostics.lastDisplayedAt).toLocaleString()
+                    : 'Not confirmed on device'}
+                </dd>
+              </div>
+              {(serverNotifStatus?.lastFailureMessage ||
+                serverNotifStatus?.lastFailureCode ||
+                deviceRegState?.error ||
+                pushRegistrationState.lastError ||
+                notifDiagnostics?.lastTokenError ||
+                notifDiagnostics?.lastDisplayFailure) && (
+                <div className="py-2 flex items-start justify-between gap-3">
+                  <dt className="text-amber-800 dark:text-amber-300 font-medium shrink-0">Most recent issue</dt>
+                  <dd className="font-semibold text-amber-900 dark:text-amber-200 text-right break-words">
+                    {serverNotifStatus?.lastFailureMessage ||
+                      serverNotifStatus?.lastFailureCode ||
+                      deviceRegState?.error ||
+                      pushRegistrationState.lastError ||
+                      notifDiagnostics?.lastTokenError ||
+                      notifDiagnostics?.lastDisplayFailure}
+                  </dd>
+                </div>
+              )}
+            </dl>
+
+            <div className="pt-1 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={testPushBusy || !user?.uid || !isOnline}
+                onClick={() => void handleSendTestPush()}
+                className="px-4 min-h-[40px] rounded-full dp-glass-orange-cta text-xs font-bold inline-flex items-center gap-2 disabled:opacity-50"
+              >
+                {testPushBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                Send Test Notification
+              </button>
+            </div>
+
+            {testPushResult && (
+              <div
+                className={`rounded-2xl p-3 text-[0.6875rem] border ${
+                  testPushResult.ok
+                    ? 'border-teal-300/70 bg-teal-50/80 text-teal-900 dark:bg-teal-950/30 dark:border-teal-700/60 dark:text-teal-200'
+                    : 'border-amber-300/70 bg-amber-50/80 text-amber-900 dark:bg-amber-950/30 dark:border-amber-700/60 dark:text-amber-200'
+                }`}
+              >
+                <p className="font-bold">
+                  {testPushResult.ok
+                    ? `Accepted by FCM (${testPushResult.acceptedCount} sent${testPushResult.rejectedCount > 0 ? `, ${testPushResult.rejectedCount} rejected` : ''})`
+                    : `Not delivered (${testPushResult.status.replace(/_/g, ' ')})`}
+                </p>
+                <p className="mt-0.5">{testPushResult.message}</p>
+                {testPushResult.ok && (
+                  <p className="mt-1 opacity-85">
+                    Acceptance by FCM confirms the server sent the message. Android device display is only confirmed once the notification appears in your status bar.
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="rounded-[24px] dp-glass-regular p-4 text-[0.6875rem] text-slate-600 dark:text-slate-300 leading-relaxed space-y-1.5">
+            <p>
+              In-app bell notifications work immediately while DeliverPin is open. Background Android push alerts activate once <code className="font-mono">google-services.json</code>, Firestore rules, and the Cloud Functions notification worker are deployed for your Firebase project.
+            </p>
+            <p>
+              GPS arrival detection runs only while DeliverPin is open in the foreground. Arrival cannot be detected automatically while the app is minimized, backgrounded, or closed.
+            </p>
           </section>
         </div>
       )}

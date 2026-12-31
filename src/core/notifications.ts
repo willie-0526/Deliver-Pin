@@ -215,6 +215,7 @@ export function getNotificationEventCategory(
     case 'delivery_offered':
     case 'delivery_assigned':
     case 'delivery_reassigned':
+    case 'delivery_cancelled':
       return 'delivery_assignments';
     case 'delivery_accepted':
     case 'delivery_declined':
@@ -241,6 +242,7 @@ export function getNotificationEventCategory(
     case 'order_cancelled':
     case 'invitation':
     case 'status_change':
+    case 'test_notification':
     default:
       return 'business_activity';
   }
@@ -342,9 +344,26 @@ interface DeliverPinNotificationHost {
   requestNotificationPermission?: () => string;
   openNotificationSettings?: () => boolean;
   getFcmToken?: () => string;
+  hasFcmToken?: () => boolean;
+  refreshFcmToken?: () => boolean;
+  getNotificationDiagnostics?: () => string;
   syncNotificationPreferences?: (json: string) => void;
   showLocalNotification?: (json: string) => boolean;
   clearPendingTokenOnLogout?: () => void;
+}
+
+export interface NativeNotificationDiagnostics {
+  platform: 'android' | 'web';
+  permissionState: NotificationPermissionState;
+  firebaseConfigured: boolean;
+  hasFcmToken: boolean;
+  lastTokenSavedAt: number;
+  lastTokenError: string;
+  lastReceivedAt: number;
+  lastDisplayedAt: number;
+  lastDisplayFailure: string;
+  lastOpenedAt: number;
+  lastEventType: string;
 }
 
 function getAndroidHost(): DeliverPinNotificationHost | null {
@@ -427,6 +446,72 @@ export function getNativeFcmToken(): string | null {
   }
 }
 
+export function hasNativeFcmToken(): boolean {
+  const host = getAndroidHost();
+  if (!host) return false;
+  if (typeof host.hasFcmToken === 'function') {
+    try {
+      return host.hasFcmToken() === true;
+    } catch {
+      return false;
+    }
+  }
+  return Boolean(getNativeFcmToken());
+}
+
+export function refreshNativeFcmToken(): boolean {
+  const host = getAndroidHost();
+  if (!host || typeof host.refreshFcmToken !== 'function') return false;
+  try {
+    return host.refreshFcmToken() === true;
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeNotificationDiagnostics(): NativeNotificationDiagnostics {
+  const host = getAndroidHost();
+  if (host && typeof host.getNotificationDiagnostics === 'function') {
+    try {
+      const parsed = JSON.parse(host.getNotificationDiagnostics()) as Partial<NativeNotificationDiagnostics>;
+      return {
+        platform: 'android',
+        permissionState:
+          parsed.permissionState === 'granted' ||
+          parsed.permissionState === 'denied' ||
+          parsed.permissionState === 'prompt' ||
+          parsed.permissionState === 'unsupported'
+            ? parsed.permissionState
+            : getNotificationPermissionState(),
+        firebaseConfigured: Boolean(parsed.firebaseConfigured),
+        hasFcmToken: Boolean(parsed.hasFcmToken),
+        lastTokenSavedAt: typeof parsed.lastTokenSavedAt === 'number' ? parsed.lastTokenSavedAt : 0,
+        lastTokenError: typeof parsed.lastTokenError === 'string' ? parsed.lastTokenError : '',
+        lastReceivedAt: typeof parsed.lastReceivedAt === 'number' ? parsed.lastReceivedAt : 0,
+        lastDisplayedAt: typeof parsed.lastDisplayedAt === 'number' ? parsed.lastDisplayedAt : 0,
+        lastDisplayFailure: typeof parsed.lastDisplayFailure === 'string' ? parsed.lastDisplayFailure : '',
+        lastOpenedAt: typeof parsed.lastOpenedAt === 'number' ? parsed.lastOpenedAt : 0,
+        lastEventType: typeof parsed.lastEventType === 'string' ? parsed.lastEventType : '',
+      };
+    } catch {
+      // Fallback below
+    }
+  }
+  return {
+    platform: isNativeAndroidNotificationHost() ? 'android' : 'web',
+    permissionState: getNotificationPermissionState(),
+    firebaseConfigured: false,
+    hasFcmToken: hasNativeFcmToken(),
+    lastTokenSavedAt: 0,
+    lastTokenError: isNativeAndroidNotificationHost() ? '' : 'web_browser_host',
+    lastReceivedAt: 0,
+    lastDisplayedAt: 0,
+    lastDisplayFailure: '',
+    lastOpenedAt: 0,
+    lastEventType: '',
+  };
+}
+
 export function syncNotificationPreferencesToHost(prefs: NotificationPreferences): void {
   const host = getAndroidHost();
   if (!host || typeof host.syncNotificationPreferences !== 'function') return;
@@ -444,6 +529,42 @@ export function clearNativeTokenOnLogout(): void {
     host.clearPendingTokenOnLogout();
   } catch {
     // Non-fatal
+  }
+}
+
+// Tracks offline logout deactivation so a previous user's device doc is deactivated on reconnect
+const PENDING_LOGOUT_CLEANUP_KEY = 'deliverpin_pending_push_logout_v1';
+
+export function markPendingLogoutDeviceCleanup(uid: string, deviceId: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage || !uid || !deviceId) return;
+    window.localStorage.setItem(PENDING_LOGOUT_CLEANUP_KEY, JSON.stringify({ uid, deviceId, at: Date.now() }));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getPendingLogoutDeviceCleanup(): { uid: string; deviceId: string; at: number } | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PENDING_LOGOUT_CLEANUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { uid?: string; deviceId?: string; at?: number };
+    if (typeof parsed.uid === 'string' && typeof parsed.deviceId === 'string') {
+      return { uid: parsed.uid, deviceId: parsed.deviceId, at: parsed.at || 0 };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingLogoutDeviceCleanup(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.removeItem(PENDING_LOGOUT_CLEANUP_KEY);
+  } catch {
+    // Ignore
   }
 }
 
@@ -597,7 +718,7 @@ export function parseNotificationPayload(raw: unknown): NotificationDeepLinkPayl
     const rec = obj as Record<string, unknown>;
     const businessId = typeof rec.businessId === 'string' ? rec.businessId.trim() : '';
     const type = typeof rec.type === 'string' ? rec.type.trim() : '';
-    if (!businessId || !type) return null;
+    if (!type || (!businessId && type !== 'test_notification')) return null;
     return {
       id: typeof rec.id === 'string' ? rec.id : undefined,
       dedupeKey: typeof rec.dedupeKey === 'string' ? rec.dedupeKey : undefined,
@@ -650,6 +771,21 @@ export function resolveNotificationRoute(
 ): ResolvedNotificationRoute {
   if (!context.isAuthenticated) {
     return { allowed: false, reason: 'unauthenticated' };
+  }
+
+  // Test notification always opens the caller's own Notification Diagnostic screen
+  if (payload.type === 'test_notification' || payload.targetScreen === 'account_notifications') {
+    const preferredBiz =
+      context.activeBusinessId ||
+      context.memberships.find((m) => m.status === 'active' && !m.removedAt)?.businessId ||
+      payload.businessId ||
+      'local';
+    return {
+      allowed: true,
+      targetBusinessId: preferredBiz,
+      section: 'account',
+      subRoute: 'account:settings:notifications',
+    };
   }
 
   const membership = context.memberships.find(
@@ -716,6 +852,7 @@ export function resolveNotificationRoute(
         case 'delivery_declined':
         case 'delivery_assigned':
         case 'delivery_reassigned':
+        case 'delivery_cancelled':
         case 'delivery_started':
         case 'handover_completed':
         case 'handover_failed':
@@ -812,13 +949,6 @@ export function resolveNotificationRoute(
         targetBusinessId: membership.businessId,
         section: 'sales',
         subRoute: 'sales:reports',
-      };
-    case 'account_notifications':
-      return {
-        allowed: true,
-        targetBusinessId: membership.businessId,
-        section: 'account',
-        subRoute: 'account:settings:notifications',
       };
     case 'account_team':
       return {

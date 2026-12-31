@@ -163,6 +163,12 @@ service cloud.firestore {
           ]);
         allow delete: if false;
       }
+
+      // Server-written notification diagnostic summary (read-only for owning user; no raw tokens)
+      match /notificationStatus/{statusId} {
+        allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId && statusId == 'current';
+        allow list, create, update, delete: if false;
+      }
     }
 
     // --- User Membership Directory (strictly scoped to own UID) ---
@@ -924,11 +930,11 @@ service cloud.firestore {
           && incoming().type in [
             'new_order', 'order_assigned', 'order_reassigned', 'order_cancelled', 'order_refunded',
             'delivery_request', 'delivery_offered', 'delivery_assigned', 'delivery_reassigned',
-            'delivery_accepted', 'delivery_declined', 'delivery_started', 'delivery_arrived',
-            'handover_completed', 'handover_failed', 'dispatch_expired', 'all_declined',
-            'payment_recorded', 'payment_submitted', 'payment_verified', 'payment_rejected',
-            'reconciliation_required', 'reconciliation_completed', 'reconciliation_attention',
-            'low_stock', 'invitation', 'status_change'
+            'delivery_cancelled', 'delivery_accepted', 'delivery_declined', 'delivery_started',
+            'delivery_arrived', 'handover_completed', 'handover_failed', 'dispatch_expired',
+            'all_declined', 'payment_recorded', 'payment_submitted', 'payment_verified',
+            'payment_rejected', 'reconciliation_required', 'reconciliation_completed',
+            'reconciliation_attention', 'low_stock', 'invitation', 'status_change'
           ]
           && isBoundedStr(incoming().title, 120)
           && isBoundedStr(incoming().body, 300)

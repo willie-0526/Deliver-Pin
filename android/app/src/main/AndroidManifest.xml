@@ -91,13 +91,16 @@
                  only when APP_LINK_HOST or VITE_PUBLIC_APP_URL is explicitly configured at build time. -->
         </activity>
 
-        <!-- Default Firebase Cloud Messaging notification channel (matches DeliverPinNotificationHelper) -->
+        <!-- Default Firebase Cloud Messaging notification channel, monochrome icon & color -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="dp_business_activity" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
-            android:resource="@mipmap/ic_launcher" />
+            android:resource="@drawable/ic_stat_deliverpin" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_color"
+            android:resource="@color/dp_notification_accent" />
 
         <!-- Native Firebase Cloud Messaging receiver (non-exported; private lock-screen display) -->
         <service

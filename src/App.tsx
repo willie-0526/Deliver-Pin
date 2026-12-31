@@ -232,6 +232,7 @@ const AppShell: React.FC = () => {
   const membershipsRef = useRef(memberships);
   const activeBusinessIdRef = useRef<string | null>(activeBusiness?.id ?? null);
   const selectBusinessRef = useRef(selectBusiness);
+  const processedNotifTapKeysRef = useRef<Set<string>>(new Set());
   posRecoveryActiveRef.current = Boolean(posRecoveryState?.active);
   mandatoryDeliveryActiveRef.current = Boolean(mandatoryDeliveryLock);
   posLockActiveRef.current = posLockActive;
@@ -321,6 +322,17 @@ const AppShell: React.FC = () => {
     const routeNotificationPayload = (raw: unknown): boolean => {
       const payload = parseNotificationPayload(raw);
       if (!payload) return false;
+      // Deduplicate repeated bridge/intent replay of the same notification tap
+      if (payload.dedupeKey) {
+        if (processedNotifTapKeysRef.current.has(payload.dedupeKey)) {
+          return true;
+        }
+        processedNotifTapKeysRef.current.add(payload.dedupeKey);
+        if (processedNotifTapKeysRef.current.size > 50) {
+          const oldest = processedNotifTapKeysRef.current.values().next().value;
+          if (oldest) processedNotifTapKeysRef.current.delete(oldest);
+        }
+      }
       // Never bypass mandatory POS Google recovery or unauthenticated state
       if (
         posRecoveryActiveRef.current ||
@@ -352,17 +364,28 @@ const AppShell: React.FC = () => {
           appNavigationManager.switchSection(resolved.section);
         }
         if (resolved.subRoute === 'sales:orders') {
-          appNavigationManager.pushRoute('sales:orders', { entityId: resolved.entityId });
+          appNavigationManager.pushRoute('sales:orders', {
+            entityId: resolved.entityId,
+            replaceSameLevel: true,
+          });
         } else if (resolved.subRoute === 'sales:sales') {
-          appNavigationManager.pushRoute('sales:sales', { entityId: resolved.entityId });
+          appNavigationManager.pushRoute('sales:sales', {
+            entityId: resolved.entityId,
+            replaceSameLevel: true,
+          });
         } else if (resolved.subRoute === 'sales:inventory') {
-          appNavigationManager.pushRoute('sales:inventory', { entityId: resolved.entityId });
+          appNavigationManager.pushRoute('sales:inventory', {
+            entityId: resolved.entityId,
+            replaceSameLevel: true,
+          });
         } else if (resolved.subRoute === 'sales:reports') {
-          appNavigationManager.pushRoute('sales:reports');
+          appNavigationManager.pushRoute('sales:reports', { replaceSameLevel: true });
         } else if (resolved.subRoute === 'account:settings:notifications') {
-          appNavigationManager.pushRoute('account:settings:notifications');
+          appNavigationManager.pushRoute('account:settings:notifications', {
+            replaceSameLevel: true,
+          });
         } else if (resolved.subRoute === 'account:team') {
-          appNavigationManager.pushRoute('account:team');
+          appNavigationManager.pushRoute('account:team', { replaceSameLevel: true });
         }
         setNotifOpen(false);
       };

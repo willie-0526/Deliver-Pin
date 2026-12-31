@@ -13,19 +13,29 @@ import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.google.firebase.FirebaseApp
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * Centralized Android notification helper for DeliverPin.
  * Manages notification channels, VISIBILITY_PRIVATE lock-screen redaction,
- * preference-aware sound/vibration settings, deduplication, and FCM token storage.
+ * preference-aware sound/vibration settings, deduplication, safe diagnostics,
+ * and FCM token storage without ever exposing raw tokens in UI or logs.
  */
 object DeliverPinNotificationHelper {
 
     const val EXTRA_NOTIFICATION_PAYLOAD = "dp_notif_json"
     private const val PREFS_NAME = "deliverpin_notifications"
     private const val KEY_FCM_TOKEN = "fcm_token"
+    private const val KEY_FCM_TOKEN_SAVED_AT = "fcm_token_saved_at"
+    private const val KEY_FCM_TOKEN_ERROR = "fcm_token_error"
+    private const val KEY_PERMISSION_REQUESTED = "notif_permission_requested"
+    private const val KEY_LAST_RECEIVED_AT = "notif_last_received_at"
+    private const val KEY_LAST_DISPLAYED_AT = "notif_last_displayed_at"
+    private const val KEY_LAST_DISPLAY_FAILURE = "notif_last_display_failure"
+    private const val KEY_LAST_OPENED_AT = "notif_last_opened_at"
+    private const val KEY_LAST_EVENT_TYPE = "notif_last_event_type"
     private const val KEY_PREFS_JSON = "notif_prefs_json"
     private const val KEY_SEEN_KEYS = "seen_dedupe_keys"
     private const val MAX_SEEN_KEYS = 120
@@ -53,32 +63,32 @@ object DeliverPinNotificationHelper {
     private val allChannels = listOf(
         ChannelSpec(
             CHANNEL_ORDERS,
-            "New Orders",
-            "Alerts when new orders are created or assigned.",
+            "New Deliveries",
+            "Alerts when new deliveries or orders are created or assigned.",
             NotificationManager.IMPORTANCE_HIGH,
         ),
         ChannelSpec(
             CHANNEL_DELIVERY_ASSIGNMENTS,
             "Delivery Assignments",
-            "Dispatch requests, assignments, and reassignments.",
+            "Dispatch requests, assignments, cancellations, and reassignments.",
             NotificationManager.IMPORTANCE_HIGH,
         ),
         ChannelSpec(
             CHANNEL_DELIVERY_PROGRESS,
             "Delivery Progress",
-            "Updates when riders accept, start, or finish deliveries.",
+            "Updates when riders accept, start, or complete deliveries.",
             NotificationManager.IMPORTANCE_DEFAULT,
         ),
         ChannelSpec(
             CHANNEL_ARRIVAL_ALERTS,
             "Arrival Alerts",
-            "Local alerts when approaching a delivery destination.",
+            "Alerts when approaching a delivery destination.",
             NotificationManager.IMPORTANCE_HIGH,
         ),
         ChannelSpec(
             CHANNEL_PAYMENTS,
             "Payment Updates",
-            "Updates when payments or refunds are recorded.",
+            "Updates when payments are recorded, verified, rejected, or refunded.",
             NotificationManager.IMPORTANCE_DEFAULT,
         ),
         ChannelSpec(
@@ -101,6 +111,14 @@ object DeliverPinNotificationHelper {
         ),
     )
 
+    fun isFirebaseConfigured(context: Context): Boolean {
+        return try {
+            FirebaseApp.getApps(context).isNotEmpty()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -110,24 +128,36 @@ object DeliverPinNotificationHelper {
                 description = spec.description
                 lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
                 enableVibration(true)
+                setShowBadge(true)
             }
             manager.createNotificationChannel(channel)
         }
     }
 
+    fun markPermissionRequested(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PERMISSION_REQUESTED, true)
+            .apply()
+    }
+
     fun getPermissionState(context: Context): String {
+        val managerEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
+            val requestedBefore = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_PERMISSION_REQUESTED, false)
             when {
-                granted && NotificationManagerCompat.from(context).areNotificationsEnabled() -> "granted"
-                !NotificationManagerCompat.from(context).areNotificationsEnabled() -> "denied"
+                granted && managerEnabled -> "granted"
+                granted && !managerEnabled -> "denied"
+                !granted && requestedBefore -> "denied"
                 else -> "prompt"
             }
         } else {
-            if (NotificationManagerCompat.from(context).areNotificationsEnabled()) "granted" else "denied"
+            if (managerEnabled) "granted" else "denied"
         }
     }
 
@@ -153,11 +183,64 @@ object DeliverPinNotificationHelper {
 
     fun saveFcmToken(context: Context, token: String?) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (token.isNullOrBlank()) {
-            prefs.edit().remove(KEY_FCM_TOKEN).apply()
+        val trimmed = token?.trim().orEmpty()
+        if (trimmed.length < 10) {
+            prefs.edit()
+                .remove(KEY_FCM_TOKEN)
+                .apply()
         } else {
-            prefs.edit().putString(KEY_FCM_TOKEN, token.trim()).apply()
+            prefs.edit()
+                .putString(KEY_FCM_TOKEN, trimmed)
+                .putLong(KEY_FCM_TOKEN_SAVED_AT, System.currentTimeMillis())
+                .remove(KEY_FCM_TOKEN_ERROR)
+                .apply()
         }
+    }
+
+    fun clearFcmTokenOnLogout(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_FCM_TOKEN)
+            .remove(KEY_FCM_TOKEN_SAVED_AT)
+            .apply()
+    }
+
+    fun recordTokenError(context: Context, errorCode: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FCM_TOKEN_ERROR, errorCode.take(120))
+            .apply()
+    }
+
+    fun recordNotificationReceived(context: Context, eventType: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_RECEIVED_AT, System.currentTimeMillis())
+            .putString(KEY_LAST_EVENT_TYPE, eventType.take(64))
+            .apply()
+    }
+
+    fun recordNotificationDisplayed(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_DISPLAYED_AT, System.currentTimeMillis())
+            .remove(KEY_LAST_DISPLAY_FAILURE)
+            .apply()
+    }
+
+    fun recordDisplayFailure(context: Context, reason: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_DISPLAY_FAILURE, reason.take(120))
+            .apply()
+    }
+
+    fun recordNotificationOpened(context: Context, eventType: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_OPENED_AT, System.currentTimeMillis())
+            .putString(KEY_LAST_EVENT_TYPE, eventType.take(64))
+            .apply()
     }
 
     fun getSavedFcmToken(context: Context): String {
@@ -165,9 +248,33 @@ object DeliverPinNotificationHelper {
             .getString(KEY_FCM_TOKEN, "") ?: ""
     }
 
+    fun hasSavedFcmToken(context: Context): Boolean {
+        return getSavedFcmToken(context).length >= 10
+    }
+
+    /**
+     * Returns safe diagnostic metadata strictly WITHOUT the raw FCM token value.
+     */
+    fun getDiagnosticsJson(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val hasToken = (prefs.getString(KEY_FCM_TOKEN, "") ?: "").length >= 10
+        return JSONObject().apply {
+            put("platform", "android")
+            put("permissionState", getPermissionState(context))
+            put("firebaseConfigured", isFirebaseConfigured(context))
+            put("hasFcmToken", hasToken)
+            put("lastTokenSavedAt", prefs.getLong(KEY_FCM_TOKEN_SAVED_AT, 0L))
+            put("lastTokenError", prefs.getString(KEY_FCM_TOKEN_ERROR, "") ?: "")
+            put("lastReceivedAt", prefs.getLong(KEY_LAST_RECEIVED_AT, 0L))
+            put("lastDisplayedAt", prefs.getLong(KEY_LAST_DISPLAYED_AT, 0L))
+            put("lastDisplayFailure", prefs.getString(KEY_LAST_DISPLAY_FAILURE, "") ?: "")
+            put("lastOpenedAt", prefs.getLong(KEY_LAST_OPENED_AT, 0L))
+            put("lastEventType", prefs.getString(KEY_LAST_EVENT_TYPE, "") ?: "")
+        }.toString()
+    }
+
     fun savePreferencesJson(context: Context, json: String) {
         try {
-            // Validate JSON before saving
             JSONObject(json)
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -250,16 +357,25 @@ object DeliverPinNotificationHelper {
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return false
+            if (!granted) {
+                recordDisplayFailure(context, "permission_denied")
+                return false
+            }
         }
-        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
-        if (dedupeKey.isNotBlank() && isDuplicate(context, dedupeKey)) return false
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            recordDisplayFailure(context, "notifications_disabled")
+            return false
+        }
+        if (dedupeKey.isNotBlank() && isDuplicate(context, dedupeKey)) {
+            return false
+        }
 
         createChannels(context)
         val prefs = readPreferences(context)
         val soundOn = soundEnabledOverride ?: prefs.optBoolean("soundEnabled", true)
         val vibrateOn = vibrationEnabledOverride ?: prefs.optBoolean("vibrationEnabled", true)
         val safeChannel = resolveValidChannelId(channelId)
+        val accentColor = ContextCompat.getColor(context, R.color.dp_notification_accent)
 
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -277,7 +393,8 @@ object DeliverPinNotificationHelper {
 
         // VISIBILITY_PRIVATE ensures lock screen shows only the redacted public notification
         val publicNotification = NotificationCompat.Builder(context, safeChannel)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_deliverpin)
+            .setColor(accentColor)
             .setContentTitle(publicTitle.take(60))
             .setContentText(publicBody.take(120))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
@@ -285,7 +402,8 @@ object DeliverPinNotificationHelper {
             .build()
 
         val builder = NotificationCompat.Builder(context, safeChannel)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_deliverpin)
+            .setColor(accentColor)
             .setContentTitle(sanitizeLockScreenText(title).take(70))
             .setContentText(sanitizeLockScreenText(body))
             .setStyle(NotificationCompat.BigTextStyle().bigText(sanitizeLockScreenText(body)))
@@ -313,10 +431,13 @@ object DeliverPinNotificationHelper {
         return try {
             NotificationManagerCompat.from(context).notify(notifId, builder.build())
             if (dedupeKey.isNotBlank()) markSeen(context, dedupeKey)
+            recordNotificationDisplayed(context)
             true
         } catch (_: SecurityException) {
+            recordDisplayFailure(context, "security_exception")
             false
         } catch (_: Exception) {
+            recordDisplayFailure(context, "display_exception")
             false
         }
     }

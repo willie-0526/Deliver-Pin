@@ -2,8 +2,10 @@ package com.deliverpin.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
@@ -43,6 +45,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.deliverpin.app.possecurity.PosLocalAccessManager
 import com.deliverpin.app.possecurity.SecurePinKeypadDialog
+import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -91,6 +94,16 @@ class MainActivity : AppCompatActivity() {
     private var pendingNotificationPayloadForJs: String? = null
     private var notificationDispatchInFlight = false
     private var notificationDispatchSeq = 0L
+    private var lastHandledNotificationDedupeKey: String? = null
+    private var fcmTokenReceiverRegistered = false
+
+    private val fcmTokenRefreshReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == DeliverPinMessagingService.ACTION_FCM_TOKEN_REFRESH) {
+                notifyWebViewTokenStateChanged()
+            }
+        }
+    }
 
     // Real connectivity tracking (replaces unconditional synthetic 'online' on resume)
     private var connectivityManager: ConnectivityManager? = null
@@ -479,8 +492,10 @@ class MainActivity : AppCompatActivity() {
         })
 
         registerRealNetworkCallback()
+        registerFcmTokenReceiver()
         scheduleBackgroundSync()
         DeliverPinNotificationHelper.createChannels(this)
+        fetchCurrentFcmToken()
 
         if (savedInstanceState == null) {
             extractNotificationPayload(intent)?.let { pendingNotificationPayloadForJs = it }
@@ -647,9 +662,94 @@ class MainActivity : AppCompatActivity() {
             val parsed = JSONObject(raw)
             val businessId = parsed.optString("businessId", "")
             val type = parsed.optString("type", "")
-            if (businessId.isNotBlank() && type.isNotBlank()) parsed.toString() else null
+            if (type.isBlank() || (businessId.isBlank() && type != "test_notification")) {
+                return null
+            }
+            val dedupeKey = parsed.optString("dedupeKey", "")
+            if (dedupeKey.isNotBlank() && dedupeKey == lastHandledNotificationDedupeKey) {
+                return null
+            }
+            if (dedupeKey.isNotBlank()) {
+                lastHandledNotificationDedupeKey = dedupeKey
+            }
+            DeliverPinNotificationHelper.recordNotificationOpened(this, type)
+            parsed.toString()
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun registerFcmTokenReceiver() {
+        if (fcmTokenReceiverRegistered) return
+        try {
+            val filter = IntentFilter(DeliverPinMessagingService.ACTION_FCM_TOKEN_REFRESH)
+            ContextCompat.registerReceiver(
+                this,
+                fcmTokenRefreshReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            fcmTokenReceiverRegistered = true
+        } catch (_: Exception) {
+            fcmTokenReceiverRegistered = false
+        }
+    }
+
+    private fun unregisterFcmTokenReceiver() {
+        if (!fcmTokenReceiverRegistered) return
+        try {
+            unregisterReceiver(fcmTokenRefreshReceiver)
+        } catch (_: Exception) {
+            // Ignore duplicate unregister
+        } finally {
+            fcmTokenReceiverRegistered = false
+        }
+    }
+
+    private fun notifyWebViewTokenStateChanged() {
+        if (webViewDestroyed) return
+        val hasToken = DeliverPinNotificationHelper.hasSavedFcmToken(this)
+        mainHandler.post {
+            if (webViewDestroyed) return@post
+            try {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('deliverpin:fcm-token', { detail: { hasToken: $hasToken } }));",
+                    null
+                )
+            } catch (_: Exception) {
+                // Ignore if WebView is tearing down
+            }
+        }
+    }
+
+    /**
+     * Explicitly retrieves the current FCM registration token via FirebaseMessaging.getInstance().token
+     * instead of relying solely on onNewToken(). Safely skips when google-services.json is absent.
+     */
+    private fun fetchCurrentFcmToken() {
+        if (!DeliverPinNotificationHelper.isFirebaseConfigured(this)) {
+            DeliverPinNotificationHelper.recordTokenError(this, "firebase_not_configured")
+            notifyWebViewTokenStateChanged()
+            return
+        }
+        try {
+            FirebaseMessaging.getInstance().token
+                .addOnCompleteListener { task ->
+                    if (task.isSuccessful) {
+                        val token = task.result
+                        if (!token.isNullOrBlank()) {
+                            DeliverPinNotificationHelper.saveFcmToken(this, token)
+                        } else {
+                            DeliverPinNotificationHelper.recordTokenError(this, "empty_fcm_token")
+                        }
+                    } else {
+                        DeliverPinNotificationHelper.recordTokenError(this, "token_fetch_failed")
+                    }
+                    notifyWebViewTokenStateChanged()
+                }
+        } catch (_: Exception) {
+            DeliverPinNotificationHelper.recordTokenError(this, "token_fetch_exception")
+            notifyWebViewTokenStateChanged()
         }
     }
 
@@ -849,6 +949,7 @@ class MainActivity : AppCompatActivity() {
             }
             val current = DeliverPinNotificationHelper.getPermissionState(this@MainActivity)
             if (current == "granted") return "granted"
+            DeliverPinNotificationHelper.markPermissionRequested(this@MainActivity)
             runOnUiThread {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
@@ -863,6 +964,22 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getFcmToken(): String {
             return DeliverPinNotificationHelper.getSavedFcmToken(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun hasFcmToken(): Boolean {
+            return DeliverPinNotificationHelper.hasSavedFcmToken(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun refreshFcmToken(): Boolean {
+            fetchCurrentFcmToken()
+            return DeliverPinNotificationHelper.isFirebaseConfigured(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun getNotificationDiagnostics(): String {
+            return DeliverPinNotificationHelper.getDiagnosticsJson(this@MainActivity)
         }
 
         @JavascriptInterface
@@ -903,6 +1020,19 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun clearPendingTokenOnLogout() {
             pendingNotificationPayloadForJs = null
+            lastHandledNotificationDedupeKey = null
+            DeliverPinNotificationHelper.clearFcmTokenOnLogout(this@MainActivity)
+            if (DeliverPinNotificationHelper.isFirebaseConfigured(this@MainActivity)) {
+                try {
+                    // Delete local instance ID token on logout so a signed-out/previous user on a shared
+                    // device can never keep receiving notifications via this registration token.
+                    FirebaseMessaging.getInstance().deleteToken().addOnCompleteListener {
+                        // Do not auto-fetch immediately while signed out; next sign-in calls refreshFcmToken()
+                    }
+                } catch (_: Exception) {
+                    // Non-fatal on offline/unconfigured environments
+                }
+            }
         }
     }
 
@@ -1224,6 +1354,10 @@ class MainActivity : AppCompatActivity() {
         if (webAppReadyForEvents && !webViewDestroyed && pendingNotificationPayloadForJs != null) {
             dispatchPendingNotificationToWebApp()
         }
+        // Re-check FCM token on resume (covers offline startup followed by reconnection or app update)
+        if (!DeliverPinNotificationHelper.hasSavedFcmToken(this)) {
+            fetchCurrentFcmToken()
+        }
         // Only signal connectivity restoration if actual network availability transitioned offline -> online
         val nowAvailable = isNetworkCurrentlyAvailable()
         if (nowAvailable && !lastKnownNetworkAvailable) {
@@ -1253,6 +1387,7 @@ class MainActivity : AppCompatActivity() {
         cancelInFlightInviteDispatch()
         cancelInFlightNotificationDispatch()
         unregisterRealNetworkCallback()
+        unregisterFcmTokenReceiver()
         cancelFileChooser()
         super.onDestroy()
     }

@@ -17,7 +17,8 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, isOfflineOrNetworkError, OperationType } from './firebase';
+import { httpsCallable } from 'firebase/functions';
+import { db, functions, handleFirestoreError, isOfflineOrNetworkError, OperationType } from './firebase';
 import {
   DEFAULT_STAFF_PERMISSIONS,
   normalizeStaffPermissions,
@@ -1606,22 +1607,22 @@ export async function acceptDispatchAtomic(
   const availRef = doc(db, `businesses/${businessId}/riderAvailability`, rider.uid);
 
   try {
-    return await runTransaction(db, async (tx) => {
+    const result = await runTransaction(db, async (tx) => {
       const [dspSnap, memSnap, availSnap] = await Promise.all([
         tx.get(dispatchRef),
         tx.get(memberRef),
         tx.get(availRef),
       ]);
 
-      if (!dspSnap.exists()) return { outcome: 'ineligible', reason: 'Dispatch no longer exists.' };
+      if (!dspSnap.exists()) return { outcome: 'ineligible' as const, reason: 'Dispatch no longer exists.' };
       const dsp = dspSnap.data() as DeliveryDispatch;
 
       // Idempotent repeat acceptance by the winning rider
       if (dsp.status === 'accepted' && dsp.winnerUid === rider.uid) {
-        return { outcome: 'already_won', deliveryNumber: dsp.deliveryNumber };
+        return { outcome: 'already_won' as const, deliveryNumber: dsp.deliveryNumber };
       }
       if (dsp.status === 'accepted') {
-        return { outcome: 'already_assigned', winnerName: dsp.winnerName || 'another rider' };
+        return { outcome: 'already_assigned' as const, winnerName: dsp.winnerName || 'another rider' };
       }
       if (dsp.status === 'expired' || Date.now() > dsp.expiresAt) {
         if (dsp.status === 'open') {
@@ -1632,33 +1633,33 @@ export async function acceptDispatchAtomic(
             updatedAt: Date.now(),
           });
         }
-        return { outcome: 'expired' };
+        return { outcome: 'expired' as const };
       }
       if (dsp.status !== 'open') {
-        return { outcome: 'ineligible', reason: `Dispatch is ${dsp.status}.` };
+        return { outcome: 'ineligible' as const, reason: `Dispatch is ${dsp.status}.` };
       }
-      if (!memSnap.exists()) return { outcome: 'ineligible', reason: 'Membership not found.' };
+      if (!memSnap.exists()) return { outcome: 'ineligible' as const, reason: 'Membership not found.' };
       const member = memSnap.data() as BusinessMembership;
       if (member.status !== 'active' || member.role !== 'rider') {
-        return { outcome: 'ineligible', reason: 'Rider account is inactive or unauthorized.' };
+        return { outcome: 'ineligible' as const, reason: 'Rider account is inactive or unauthorized.' };
       }
       if (!dsp.recipientUids.includes(rider.uid)) {
-        return { outcome: 'ineligible', reason: 'You are not an eligible recipient for this dispatch.' };
+        return { outcome: 'ineligible' as const, reason: 'You are not an eligible recipient for this dispatch.' };
       }
       if (dsp.declinedUids.includes(rider.uid)) {
-        return { outcome: 'ineligible', reason: 'You already declined this request.' };
+        return { outcome: 'ineligible' as const, reason: 'You already declined this request.' };
       }
       const avail = availSnap.exists() ? (availSnap.data() as RiderAvailability) : undefined;
       if (avail?.activeDeliveryId && avail.activeDeliveryId !== dsp.deliveryId) {
-        return { outcome: 'ineligible', reason: 'You already have an active delivery.' };
+        return { outcome: 'ineligible' as const, reason: 'You already have an active delivery.' };
       }
 
       const delRef = doc(db, `businesses/${businessId}/deliveries`, dsp.deliveryId);
       const delSnap = await tx.get(delRef);
-      if (!delSnap.exists()) return { outcome: 'ineligible', reason: 'Delivery not found.' };
+      if (!delSnap.exists()) return { outcome: 'ineligible' as const, reason: 'Delivery not found.' };
       const delivery = delSnap.data() as Delivery;
       if (delivery.assignedToUid && delivery.assignedToUid !== rider.uid) {
-        return { outcome: 'already_assigned', winnerName: delivery.assignedToName || 'another rider' };
+        return { outcome: 'already_assigned' as const, winnerName: delivery.assignedToName || 'another rider' };
       }
 
       const now = Date.now();
@@ -1725,8 +1726,25 @@ export async function acceptDispatchAtomic(
       };
       tx.set(doc(db, `businesses/${businessId}/notifications`, notif.id), notif);
 
-      return { outcome: 'won', deliveryNumber: dsp.deliveryNumber };
+      return { outcome: 'won' as const, deliveryNumber: dsp.deliveryNumber, deliveryId: dsp.deliveryId };
     });
+
+    if (result.outcome === 'won') {
+      void emitBusinessNotificationEvent({
+        businessId,
+        actorUid: rider.uid,
+        type: 'delivery_accepted',
+        dedupeKey: `accept_${dispatchId}_${rider.uid}`,
+        title: `${rider.name} accepted ${result.deliveryNumber}`,
+        body: `Ready to start delivery ${result.deliveryNumber}.`,
+        deliveryId: result.deliveryId,
+        dispatchId,
+        assignedToUid: rider.uid,
+        entityRef: result.deliveryNumber,
+      });
+      return { outcome: 'won', deliveryNumber: result.deliveryNumber };
+    }
+    return result;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `businesses/${businessId}/dispatches/${dispatchId}`);
     throw error;
@@ -1933,6 +1951,22 @@ export async function cancelDelivery(
     };
     batch.set(doc(db, `businesses/${delivery.businessId}/assignmentHistory`, history.id), history);
     await batch.commit();
+    const cancelTargetUids = [
+      delivery.assignedToUid,
+      delivery.externalRiderUid,
+    ].filter((uid): uid is string => Boolean(uid && uid !== actor.uid));
+    void emitBusinessNotificationEvent({
+      businessId: delivery.businessId,
+      actorUid: actor.uid,
+      type: 'delivery_cancelled',
+      dedupeKey: `del_cancel_${delivery.id}_${updated.version}`,
+      title: `Delivery ${delivery.deliveryNumber} cancelled`,
+      body: 'This delivery was cancelled. Open DeliverPin for details.',
+      deliveryId: delivery.id,
+      assignedToUid: delivery.assignedToUid,
+      targetUids: cancelTargetUids.length > 0 ? Array.from(new Set(cancelTargetUids)) : undefined,
+      entityRef: delivery.deliveryNumber,
+    });
     return updated;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `businesses/${delivery.businessId}/deliveries/${delivery.id}`);
@@ -2276,12 +2310,13 @@ export async function saveDeliveryGpsArrival(
       businessId: delivery.businessId,
       actorUid: delivery.assignedToUid || delivery.createdBy,
       type: 'delivery_arrived',
-      title: `Arrival detected (${delivery.deliveryNumber})`,
-      body: 'Rider arrived near the delivery stop. Confirm handover to proceed.',
+      title: `Arriving at ${delivery.deliveryNumber}`,
+      body: 'You have arrived. Tap to confirm arrival.',
       deliveryId: delivery.id,
       assignedToUid: delivery.assignedToUid,
       entityRef: delivery.deliveryNumber,
       dedupeKey: `arr_${delivery.id}`,
+      targetScreen: 'delivery_arrival',
     });
   } catch {
     // Non-fatal; arrival state remains preserved locally on device
@@ -2454,6 +2489,11 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
           ? 'reconciliation_required'
           : 'handover_completed'
         : 'handover_failed',
+      dedupeKey: isCompleted
+        ? updatedDelivery.collectionPendingReconciliation
+          ? `reconcile_req_${delivery.id}_${updatedDelivery.version}`
+          : `handover_ok_${delivery.id}_${updatedDelivery.version}`
+        : `handover_fail_${delivery.id}_${updatedDelivery.version}`,
       title: isCompleted
         ? `Handover recorded (${delivery.deliveryNumber})`
         : `Delivery failed (${delivery.deliveryNumber})`,
@@ -2463,8 +2503,10 @@ export async function submitRiderDeliveryCompletionWithCollection(input: {
           : 'Handover confirmed. Ready to review and convert to a sale.'
         : 'Delivery could not be completed. Review details in Deliveries.',
       deliveryId: delivery.id,
+      orderId: delivery.orderId || undefined,
       assignedToUid: delivery.assignedToUid,
       entityRef: delivery.deliveryNumber,
+      targetScreen: 'delivery_detail',
     });
     return { updatedDelivery, synced: true };
   } catch (error) {
@@ -2626,9 +2668,9 @@ export async function respondToExternalOfferAtomic(input: {
     throw new Error('Responding to a delivery offer requires an active connection.');
   }
   const offerRef = doc(db, 'deliveryOffers', input.offerId);
-  return runTransaction(db, async (tx) => {
+  const outcome = await runTransaction(db, async (tx) => {
     const snap = await tx.get(offerRef);
-    if (!snap.exists()) return { status: 'cancelled' as const, offer: null };
+    if (!snap.exists()) return { status: 'cancelled' as const, offer: null, emit: null };
     const offer = snap.data() as ExternalDeliveryOffer;
     if (offer.externalRiderUid !== input.rider.uid) {
       throw new Error('This offer is not addressed to your account.');
@@ -2636,10 +2678,14 @@ export async function respondToExternalOfferAtomic(input: {
     const now = Date.now();
     if (offer.status === 'offered' && now > offer.expiresAt) {
       tx.update(offerRef, { status: 'expired', respondedAt: now, updatedAt: now });
-      return { status: 'expired' as const, offer: { ...offer, status: 'expired', respondedAt: now, updatedAt: now } };
+      return {
+        status: 'expired' as const,
+        offer: { ...offer, status: 'expired' as const, respondedAt: now, updatedAt: now },
+        emit: null,
+      };
     }
     if (offer.status !== 'offered') {
-      return { status: offer.status, offer };
+      return { status: offer.status, offer, emit: null };
     }
 
     const delRef = doc(db, `businesses/${offer.businessId}/deliveries`, offer.deliveryId);
@@ -2658,16 +2704,11 @@ export async function respondToExternalOfferAtomic(input: {
         externalOfferId: null,
         updatedAt: now,
       });
-      void emitBusinessNotificationEvent({
-        businessId: offer.businessId,
-        actorUid: input.rider.uid,
-        type: 'delivery_declined',
-        title: `External offer declined (${offer.deliveryNumber})`,
-        body: `${input.rider.name} declined. Choose another delivery person.`,
-        deliveryId: offer.deliveryId,
-        entityRef: offer.deliveryNumber,
-      });
-      return { status: 'declined' as const, offer: updatedOffer };
+      return {
+        status: 'declined' as const,
+        offer: updatedOffer,
+        emit: 'declined' as const,
+      };
     }
 
     const delSnap = await tx.get(delRef);
@@ -2696,18 +2737,40 @@ export async function respondToExternalOfferAtomic(input: {
         version: (delData.version || 1) + 1,
       });
     }
+    return {
+      status: 'accepted' as const,
+      offer: updatedOffer,
+      emit: 'accepted' as const,
+    };
+  });
+
+  // Emit push event strictly AFTER transaction commits so rollbacks/retries never emit phantoms
+  if (outcome.offer && outcome.emit === 'declined') {
     void emitBusinessNotificationEvent({
-      businessId: offer.businessId,
+      businessId: outcome.offer.businessId,
+      actorUid: input.rider.uid,
+      type: 'delivery_declined',
+      dedupeKey: `ext_decline_${outcome.offer.id}`,
+      title: `External offer declined (${outcome.offer.deliveryNumber})`,
+      body: `${input.rider.name} declined. Choose another delivery person.`,
+      deliveryId: outcome.offer.deliveryId,
+      entityRef: outcome.offer.deliveryNumber,
+    });
+  } else if (outcome.offer && outcome.emit === 'accepted') {
+    void emitBusinessNotificationEvent({
+      businessId: outcome.offer.businessId,
       actorUid: input.rider.uid,
       type: 'delivery_accepted',
-      title: `External rider accepted ${offer.deliveryNumber}`,
+      dedupeKey: `ext_accept_${outcome.offer.id}`,
+      title: `External rider accepted ${outcome.offer.deliveryNumber}`,
       body: `${input.rider.name} accepted your delivery offer.`,
-      deliveryId: offer.deliveryId,
+      deliveryId: outcome.offer.deliveryId,
       assignedToUid: input.rider.uid,
-      entityRef: offer.deliveryNumber,
+      entityRef: outcome.offer.deliveryNumber,
     });
-    return { status: 'accepted' as const, offer: updatedOffer };
-  });
+  }
+
+  return { status: outcome.status, offer: outcome.offer };
 }
 
 export async function fetchDeliveryCollectionsForBusiness(
@@ -3202,8 +3265,10 @@ export async function registerDevicePushToken(
     businessIds: string[];
     appVersion?: string;
   }
-): Promise<void> {
-  if (!uid || !input.deviceId || !input.token || input.token.trim().length < 10) return;
+): Promise<{ ok: boolean; registeredAt?: number; error?: string }> {
+  if (!uid || !input.deviceId || !input.token || input.token.trim().length < 10) {
+    return { ok: false, error: 'invalid_token_or_user' };
+  }
   const now = Date.now();
   const ref = doc(db, `users/${uid}/devices`, input.deviceId);
   const safeBizIds = Array.from(new Set(input.businessIds.filter(Boolean))).slice(0, 50);
@@ -3224,25 +3289,119 @@ export async function registerDevicePushToken(
       },
       { merge: true }
     );
+    return { ok: true, registeredAt: now };
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
     // Non-fatal: push registration must never break core offline/cloud workflow
-    console.warn('Push token registration skipped:', err instanceof Error ? err.message : err);
+    console.warn('Push token registration skipped:', msg);
+    return { ok: false, error: msg.slice(0, 140) };
   }
 }
 
 export async function deactivateDevicePushToken(
   uid: string,
   deviceId: string
-): Promise<void> {
-  if (!uid || !deviceId) return;
+): Promise<boolean> {
+  if (!uid || !deviceId) return false;
   const ref = doc(db, `users/${uid}/devices`, deviceId);
   try {
     await updateDoc(ref, {
       active: false,
       updatedAt: Date.now(),
     });
+    return true;
   } catch {
     // Non-fatal if document does not exist or device is offline
+    return false;
+  }
+}
+
+export interface ServerNotificationStatusSummary {
+  lastEventType?: string;
+  lastEventAt?: number;
+  lastDispatchAttemptAt?: number;
+  lastDispatchStatus?: string;
+  lastFcmAcceptedCount?: number;
+  lastFailureCode?: string | null;
+  lastFailureMessage?: string | null;
+  updatedAt?: number;
+}
+
+export async function fetchUserNotificationStatus(
+  uid: string
+): Promise<ServerNotificationStatusSummary | null> {
+  if (!uid) return null;
+  try {
+    const snap = await getDoc(doc(db, `users/${uid}/notificationStatus`, 'current'));
+    return snap.exists() ? (snap.data() as ServerNotificationStatusSummary) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchUserDeviceRegistrationState(
+  uid: string,
+  deviceId: string
+): Promise<{ active: boolean; updatedAt: number; platform: 'android' | 'web' | null } | null> {
+  if (!uid || !deviceId) return null;
+  try {
+    const snap = await getDoc(doc(db, `users/${uid}/devices`, deviceId));
+    if (!snap.exists()) return null;
+    const d = snap.data() as { active?: boolean; updatedAt?: number; platform?: 'android' | 'web' };
+    return {
+      active: d.active === true,
+      updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : 0,
+      platform: d.platform === 'android' || d.platform === 'web' ? d.platform : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface ServerTestPushResult {
+  ok: boolean;
+  status: 'accepted_by_fcm' | 'rejected' | 'no_active_tokens' | 'unavailable';
+  acceptedCount: number;
+  rejectedCount: number;
+  errorCode: string | null;
+  message: string;
+  attemptedAt: number;
+}
+
+/**
+ * Calls the real backend Cloud Function `sendTestPushNotification` which validates
+ * the authenticated user and active Android device token, then dispatches through FCM.
+ * Never falls back to or simulates a local notification.
+ */
+export async function requestServerTestPushNotification(input: {
+  deviceId?: string;
+  businessId?: string;
+}): Promise<ServerTestPushResult> {
+  try {
+    const callable = httpsCallable<
+      { deviceId?: string; businessId?: string },
+      ServerTestPushResult
+    >(functions, 'sendTestPushNotification');
+    const res = await callable(input);
+    return res.data;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || 'functions_error')
+        : 'functions_error';
+    return {
+      ok: false,
+      status: 'unavailable',
+      acceptedCount: 0,
+      rejectedCount: 0,
+      errorCode: code,
+      message:
+        code.includes('not-found') || code.includes('internal') || code.includes('unavailable')
+          ? `Server test endpoint is not reachable or not deployed yet (${code}). Deploy the Cloud Functions backend for your Firebase project and ensure firebase.json + google-services.json are configured.`
+          : msg.slice(0, 200),
+      attemptedAt: Date.now(),
+    };
   }
 }
 

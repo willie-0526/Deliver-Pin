@@ -364,6 +364,9 @@
     "/users/{userId}/preferences/{prefId}": {
       "description": "Owner-only notification category, sound, and vibration preferences."
     },
+    "/users/{userId}/notificationStatus/{statusId}": {
+      "description": "Server-written, user-readable notification dispatch diagnostic summary (never exposes raw FCM tokens)."
+    },
     "/businesses/{businessId}/notificationEvents/{eventId}": {
       "description": "Append-only operational events processed server-side by Cloud Functions to send redacted push alerts."
     },
