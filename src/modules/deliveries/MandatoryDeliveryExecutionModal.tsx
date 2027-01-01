@@ -37,6 +37,7 @@ import {
 import { useApp } from '../../core/AppContext';
 import { updateRiderDeliveryProgress } from '../../core/cloudService';
 import {
+  canOpenArrivalConfirmation,
   classifySubmittedPayment,
   clearDeliveryFlowDraft,
   evaluateOrderPaymentTrust,
@@ -78,31 +79,26 @@ export interface MandatoryDeliveryExecutionModalProps {
 const OUTCOME_OPTIONS: ReadonlyArray<{
   value: DeliveryOutcome;
   label: string;
-  hint: string;
   tone: 'ok' | 'fail';
 }> = [
   {
     value: 'completed',
-    label: 'Successfully handed over',
-    hint: 'Recipient received the order. Continues to payment recording.',
+    label: 'Successful Delivery',
     tone: 'ok',
   },
   {
     value: 'customer_unavailable',
     label: 'Customer unavailable',
-    hint: 'Marks delivery failed without converting to a sale.',
     tone: 'fail',
   },
   {
     value: 'customer_refused_payment',
     label: 'Customer refused',
-    hint: 'Records refusal exception without converting to a sale.',
     tone: 'fail',
   },
   {
     value: 'delivery_unsuccessful',
     label: 'Delivery unsuccessful',
-    hint: 'Other delivery issue. Preserves order and delivery for review.',
     tone: 'fail',
   },
 ];
@@ -268,8 +264,13 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
   };
 
   // --- Stage 1: Persist explicit arrival confirmation (`status -> 'arrived'`) ---
+  const arrivalGate = canOpenArrivalConfirmation(delivery, user?.uid);
   const handleConfirmArrival = async () => {
     if (busy) return;
+    if (!arrivalGate.allowed) {
+      setError(arrivalGate.reason || 'Waiting for arrival at the delivery destination.');
+      return;
+    }
     setError(null);
     setBusy(true);
     try {
@@ -340,7 +341,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
         }
         clearDeliveryFlowDraft(delivery.businessId || workspaceId, delivery.id);
         onFinished?.(
-          `${delivery.deliveryNumber} recorded as ${deliveryOutcome.replace(/_/g, ' ')}. Order was NOT converted to a sale.`,
+          `Delivery to ${delivery.customerName} recorded as ${deliveryOutcome.replace(/_/g, ' ')}. No sale was created.`,
           'warning'
         );
         return;
@@ -595,8 +596,8 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
             clearDeliveryFlowDraft(delivery.businessId || workspaceId, delivery.id);
             const recovered = rec.orderRecoveredFromLocal ? ' (recovered missing order)' : '';
             onFinished?.(
-              `${delivery.deliveryNumber} completed${recovered} → Sale ${rec.sale.saleNumber}${
-                hasPendingVerify ? ' · M-Pesa/bank ref awaiting verification' : ''
+              `Delivery to ${delivery.customerName} completed${recovered}${
+                hasPendingVerify ? ' · Payment awaiting verification' : ''
               }.`,
               hasPendingVerify ? 'warning' : 'info'
             );
@@ -604,7 +605,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
           } catch (recErr) {
             clearDeliveryFlowDraft(delivery.businessId || workspaceId, delivery.id);
             onFinished?.(
-              `${delivery.deliveryNumber} handover and payment saved, but sale conversion needs retry: ${
+              `Delivery to ${delivery.customerName} and payment saved, but sale conversion needs retry: ${
                 recErr instanceof Error ? recErr.message : 'Unknown error'
               }`,
               'warning'
@@ -614,7 +615,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
         }
 
         clearDeliveryFlowDraft(delivery.businessId || workspaceId, delivery.id);
-        onFinished?.(`${delivery.deliveryNumber} completed.`, 'info');
+        onFinished?.(`Delivery to ${delivery.customerName} completed.`, 'info');
         return;
       }
 
@@ -652,8 +653,8 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
       clearDeliveryFlowDraft(delivery.businessId || workspaceId, delivery.id);
       onFinished?.(
         res.synced
-          ? `${delivery.deliveryNumber} handover & payment saved for business verification.`
-          : `${delivery.deliveryNumber} saved on this device and queued to sync when online.`,
+          ? `Delivery to ${delivery.customerName} and payment saved for business verification.`
+          : `Delivery to ${delivery.customerName} saved on this device and queued to sync when online.`,
         res.synced ? 'info' : 'warning'
       );
     } catch (err) {
@@ -672,7 +673,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
     activeStep === 'arrival'
       ? 'Confirm Arrival'
       : activeStep === 'handover'
-        ? 'Confirm Handover'
+        ? 'Confirm Delivery'
         : 'Record Payment';
 
   return (
@@ -680,102 +681,108 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
       role="dialog"
       aria-modal="true"
       aria-labelledby="mandatory-delivery-title"
-      className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center bg-[#0A1C3F]/75 backdrop-blur-md p-0 sm:p-4"
+      className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center dp-glass-backdrop animate-dp-fade p-0 sm:p-4"
     >
       <div
-        className="w-full sm:max-w-lg max-h-[94vh] flex flex-col rounded-t-[28px] sm:rounded-[28px] bg-white border border-slate-200 shadow-2xl overflow-hidden"
+        className="w-full sm:max-w-lg max-h-[94vh] flex flex-col rounded-t-[28px] sm:rounded-[28px] dp-glass-modal animate-dp-sheet overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Minimalist Header */}
-        <div className="px-5 pt-5 pb-3 border-b border-slate-100 bg-slate-50/70">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-[0.6875rem] font-bold uppercase tracking-wider text-[#FF6B00]">
-                Step {stepIndex} of 3 · {locked ? 'Action Required' : 'Delivery Update'}
-              </p>
-              <h2 id="mandatory-delivery-title" className="text-lg font-extrabold text-[#0A1C3F] mt-0.5">
-                {stepTitle}
-              </h2>
-              <p className="text-xs text-slate-600 mt-0.5">
-                {delivery.deliveryNumber}
-                {delivery.orderNumber ? ` · ${delivery.orderNumber}` : ''} · {delivery.customerName}
-              </p>
+        {/* Liquid Glass Header */}
+        <div className="relative dp-glass-modal-header px-5 pt-5 pb-3.5 text-white">
+          <div className="dp-refract-layer dp-refract-layer-soft" aria-hidden="true" />
+          <div className="relative z-10">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-[0.6875rem] font-bold uppercase tracking-wider text-[#FF9B52]">
+                  Step {stepIndex} of 3 · {locked ? 'Action Required' : 'Delivery Update'}
+                </p>
+                <h2 id="mandatory-delivery-title" className="text-lg font-extrabold text-white mt-0.5">
+                  {stepTitle}
+                </h2>
+                <p className="text-xs text-white/80 mt-0.5">
+                  {delivery.customerName}
+                </p>
+              </div>
+              {!locked && onDismissOptional && (
+                <button
+                  type="button"
+                  onClick={onDismissOptional}
+                  disabled={busy}
+                  className="px-3 py-1.5 rounded-full text-xs font-semibold text-white bg-white/15 border border-white/25 hover:bg-white/25 transition-colors"
+                >
+                  Later
+                </button>
+              )}
             </div>
-            {!locked && onDismissOptional && (
-              <button
-                type="button"
-                onClick={onDismissOptional}
-                disabled={busy}
-                className="px-3 py-1.5 rounded-full text-xs font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-100"
-              >
-                Later
-              </button>
-            )}
-          </div>
-          {/* Simple 3-step progress bar */}
-          <div className="grid grid-cols-3 gap-1.5 mt-3">
-            {[1, 2, 3].map((n) => (
-              <div
-                key={n}
-                className={`h-1.5 rounded-full transition-colors ${
-                  n < stepIndex ? 'bg-[#0F766E]' : n === stepIndex ? 'bg-[#FF6B00]' : 'bg-slate-200'
-                }`}
-              />
-            ))}
+            {/* 3-step glass progress bar */}
+            <div className="grid grid-cols-3 gap-1.5 mt-3">
+              {[1, 2, 3].map((n) => (
+                <div
+                  key={n}
+                  className={`h-1.5 rounded-full transition-colors ${
+                    n < stepIndex ? 'bg-[#2DD4BF]' : n === stepIndex ? 'bg-[#FF7A1A]' : 'bg-white/25'
+                  }`}
+                />
+              ))}
+            </div>
           </div>
         </div>
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {error && (
-            <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+            <div className="p-3 rounded-2xl dp-badge-error text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{error}</span>
             </div>
           )}
 
           {!isOnline && (
-            <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            <div className="p-3 rounded-2xl dp-glass-amber text-xs">
               You are offline. Confirmations will be saved safely on this device and synced when connectivity returns.
             </div>
           )}
 
-          {/* STAGE 1: MANDATORY ARRIVAL CONFIRMATION */}
+          {/* STAGE 1: ARRIVAL CONFIRMATION (GEOFENCE-GUARDED) */}
           {activeStep === 'arrival' && (
             <div className="space-y-4">
-              <div className="p-4 rounded-2xl bg-teal-50/70 border border-teal-200 space-y-1.5">
-                <p className="text-sm font-bold text-[#0F766E] flex items-center gap-2">
-                  <MapPin className="w-4 h-4 shrink-0" />
-                  {delivery.gpsArrivalAt ? 'Arrival Detected at Destination' : 'Ready to Confirm Arrival?'}
-                </p>
-                <p className="text-xs text-slate-700">
-                  {delivery.destinationSnapshot?.address ||
-                    delivery.destinationSnapshot?.neighbourhood ||
-                    delivery.destinationSnapshot?.landmark ||
-                    'Pinned delivery destination'}
-                </p>
-                {typeof delivery.gpsArrivalDistanceMeters === 'number' && (
-                  <p className="text-[0.6875rem] font-medium text-[#0F766E]">
-                    GPS recorded {Math.round(delivery.gpsArrivalDistanceMeters)} m from pin
-                    {typeof delivery.gpsArrivalAccuracyMeters === 'number'
-                      ? ` (±${Math.round(delivery.gpsArrivalAccuracyMeters)} m)`
-                      : ''}
-                    .
+              {arrivalGate.allowed ? (
+                <>
+                  <div className="p-4 rounded-2xl dp-glass-verified space-y-1.5">
+                    <p className="text-sm font-bold flex items-center gap-2">
+                      <MapPin className="w-4 h-4 shrink-0" />
+                      Arrival detected
+                    </p>
+                    <p className="text-xs text-[#0A1C3F] dark:text-slate-200">
+                      {delivery.destinationSnapshot?.address ||
+                        delivery.destinationSnapshot?.neighbourhood ||
+                        delivery.destinationSnapshot?.landmark ||
+                        'Pinned delivery destination'}
+                    </p>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Ready to confirm delivery.
                   </p>
-                )}
-              </div>
-              <p className="text-xs text-slate-600">
-                GPS never marks a delivery completed automatically. Confirm that you have arrived to proceed to handover verification.
-              </p>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleConfirmArrival()}
-                className="w-full min-h-[48px] rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-sm font-bold shadow-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
-              >
-                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-                {busy ? 'Confirming Arrival...' : 'Confirm Arrival'}
-              </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleConfirmArrival()}
+                    className="w-full min-h-[48px] rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-sm font-bold border border-white/25 shadow-[0_10px_24px_-8px_rgba(13,148,136,0.45)] inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                  >
+                    {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                    {busy ? 'Confirming Arrival...' : 'Confirm Arrival'}
+                  </button>
+                </>
+              ) : (
+                <div className="p-4 rounded-2xl dp-glass-regular space-y-1.5 text-center">
+                  <p className="text-sm font-bold text-[#0A1C3F] dark:text-slate-100">
+                    Waiting for arrival
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    {arrivalGate.reason || 'Arrival confirmation unlocks when you reach the pinned delivery destination.'}
+                  </p>
+                </div>
+              )}
               <button
                 type="button"
                 disabled={busy}
@@ -784,7 +791,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                   setForceExceptionHandover(true);
                   setError(null);
                 }}
-                className="w-full min-h-[42px] rounded-full border border-red-200 bg-red-50/70 text-red-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                className="w-full min-h-[42px] rounded-full dp-badge-error text-xs font-semibold inline-flex items-center justify-center gap-1.5"
               >
                 <XCircle className="w-3.5 h-3.5" />
                 Report Issue / Cannot Deliver
@@ -792,7 +799,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
             </div>
           )}
 
-          {/* STAGE 2: MANDATORY HANDOVER CONFIRMATION */}
+          {/* STAGE 2: CONFIRM DELIVERY */}
           {activeStep === 'handover' && (
             <div className="space-y-4">
               <div className="space-y-2">
@@ -806,22 +813,21 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                         setDeliveryOutcome(opt.value);
                         setError(null);
                       }}
-                      className={`w-full p-3.5 rounded-2xl border text-left transition-colors ${
+                      className={`w-full px-4 py-3.5 rounded-2xl text-left transition-all ${
                         selected
                           ? opt.tone === 'ok'
-                            ? 'border-[#0F766E] bg-teal-50/80'
-                            : 'border-red-400 bg-red-50/80'
-                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                            ? 'dp-glass-verified ring-2 ring-[#0F766E]/45'
+                            : 'dp-badge-error ring-2 ring-red-400/45'
+                          : 'dp-glass-regular hover:brightness-[1.03]'
                       }`}
                     >
                       <p
                         className={`text-sm font-bold ${
-                          selected && opt.tone === 'fail' ? 'text-red-800' : 'text-[#0A1C3F]'
+                          selected && opt.tone === 'fail' ? '' : 'text-[#0A1C3F] dark:text-slate-100'
                         }`}
                       >
                         {opt.label}
                       </p>
-                      <p className="text-[0.6875rem] text-slate-600 mt-0.5">{opt.hint}</p>
                     </button>
                   );
                 })}
@@ -829,21 +835,21 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
 
               {deliveryOutcome === 'completed' && (
                 <div>
-                  <label className="block text-xs font-bold text-[#0A1C3F] mb-1">
+                  <label className="block text-xs font-bold text-[#0A1C3F] dark:text-slate-100 mb-1">
                     Received by (Name) *
                   </label>
                   <input
                     type="text"
                     value={recipientName}
                     onChange={(e) => setRecipientName(e.target.value)}
-                    placeholder="Who received the order?"
-                    className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-[#0A1C3F]"
+                    placeholder="Who received the delivery?"
+                    className="w-full min-h-[42px] px-4 rounded-full dp-glass-input text-sm"
                   />
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-bold text-[#0A1C3F] mb-1">
+                <label className="block text-xs font-bold text-[#0A1C3F] dark:text-slate-100 mb-1">
                   Notes {deliveryOutcome === 'completed' ? '(optional)' : '(recommended)'}
                 </label>
                 <textarea
@@ -855,7 +861,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                       ? 'Optional delivery confirmation note'
                       : 'Why could the delivery not be completed?'
                   }
-                  className="w-full p-3 rounded-xl border border-slate-300 bg-white text-xs text-[#0A1C3F]"
+                  className="w-full p-3 rounded-2xl dp-glass-input text-xs"
                 />
               </div>
 
@@ -866,11 +872,11 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                 className={`w-full min-h-[48px] rounded-full text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-60 ${
                   deliveryOutcome === 'completed'
                     ? 'dp-glass-orange-cta'
-                    : 'bg-gradient-to-b from-red-500 to-red-600 text-white shadow-sm'
+                    : 'bg-gradient-to-b from-red-500 to-red-600 text-white border border-white/25 shadow-sm'
                 }`}
               >
                 {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-                {deliveryOutcome === 'completed' ? 'Confirm Handover & Record Payment' : 'Record Failed Delivery'}
+                {deliveryOutcome === 'completed' ? 'Confirm Delivery & Continue' : 'Record Failed Delivery'}
               </button>
               {forceExceptionHandover && step === 'arrival' && (
                 <button
@@ -880,7 +886,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                     setForceExceptionHandover(false);
                     setDeliveryOutcome('completed');
                   }}
-                  className="w-full text-xs font-semibold text-slate-600 underline"
+                  className="w-full text-xs font-semibold text-slate-600 dark:text-slate-300 underline"
                 >
                   Back to Arrival Confirmation
                 </button>
@@ -893,21 +899,21 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
             <form id="mandatory-payment-form" onSubmit={handleSubmitPaymentAndFinish} className="space-y-4">
               {/* Financial Summary */}
               <div className="grid grid-cols-3 gap-2 text-center">
-                <div className="p-2.5 rounded-2xl bg-slate-50 border border-slate-200">
-                  <p className="text-[0.625rem] font-semibold uppercase text-slate-500">Order Total</p>
-                  <p className="text-xs sm:text-sm font-extrabold text-[#0A1C3F] tabular-nums mt-0.5">
+                <div className="p-2.5 rounded-2xl dp-metric-card">
+                  <p className="text-[0.625rem] font-semibold uppercase text-slate-500 dark:text-slate-400">Delivery Total</p>
+                  <p className="text-xs sm:text-sm font-extrabold text-[#0A1C3F] dark:text-slate-100 tabular-nums mt-0.5">
                     {formatMoney(orderTotalMinor)}
                   </p>
                 </div>
-                <div className="p-2.5 rounded-2xl bg-teal-50/70 border border-teal-200">
-                  <p className="text-[0.625rem] font-semibold uppercase text-[#0F766E]">Paid Before</p>
-                  <p className="text-xs sm:text-sm font-extrabold text-[#0F766E] tabular-nums mt-0.5">
+                <div className="p-2.5 rounded-2xl dp-glass-verified">
+                  <p className="text-[0.625rem] font-semibold uppercase">Paid Before</p>
+                  <p className="text-xs sm:text-sm font-extrabold tabular-nums mt-0.5">
                     {formatMoney(previouslyPaidMinor)}
                   </p>
                 </div>
-                <div className="p-2.5 rounded-2xl bg-orange-50/80 border border-orange-200">
-                  <p className="text-[0.625rem] font-semibold uppercase text-[#C2410C]">Balance Due</p>
-                  <p className="text-xs sm:text-sm font-extrabold text-[#0A1C3F] tabular-nums mt-0.5">
+                <div className="p-2.5 rounded-2xl dp-glass-amber">
+                  <p className="text-[0.625rem] font-semibold uppercase">Balance Due</p>
+                  <p className="text-xs sm:text-sm font-extrabold tabular-nums mt-0.5">
                     {formatMoney(balanceDueMinor)}
                   </p>
                 </div>
@@ -953,10 +959,10 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                       key={opt.id}
                       type="button"
                       onClick={() => handleCollectionOutcomeChange(opt.id)}
-                      className={`px-3 py-2.5 rounded-xl border text-xs font-bold transition-colors ${
+                      className={`px-3 py-2.5 rounded-xl text-xs font-bold transition-all ${
                         collectionOutcome === opt.id
-                          ? 'border-[#0F766E] bg-teal-50 text-[#0F766E]'
-                          : 'border-slate-200 bg-white text-[#0A1C3F]'
+                          ? 'dp-glass-verified ring-2 ring-[#0F766E]/45'
+                          : 'dp-glass-regular text-[#0A1C3F] dark:text-slate-100'
                       }`}
                     >
                       {opt.label}
@@ -991,13 +997,13 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                   )}
 
                   {paymentRows.map((row) => (
-                    <div key={row.id} className="p-3 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2">
+                    <div key={row.id} className="p-3 rounded-2xl dp-glass-regular space-y-2">
                       <div className="grid grid-cols-2 gap-2">
                         <select
                           aria-label="Payment method"
                           value={row.method}
                           onChange={(e) => updatePaymentRow(row.id, { method: e.target.value as CollectionMethod })}
-                          className="min-h-[38px] px-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-[#0A1C3F]"
+                          className="min-h-[38px] px-3 rounded-full dp-glass-input text-xs font-semibold"
                         >
                           {!isExternalRider && <option value="cash">Cash</option>}
                           <option value="mpesa">M-Pesa</option>
@@ -1012,7 +1018,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                             value={row.amountText}
                             onChange={(e) => updatePaymentRow(row.id, { amountText: e.target.value })}
                             placeholder="Amount (KES)"
-                            className="flex-1 min-w-0 min-h-[38px] px-2.5 rounded-xl border border-slate-300 bg-white text-xs text-[#0A1C3F] tabular-nums"
+                            className="flex-1 min-w-0 min-h-[38px] px-3 rounded-full dp-glass-input text-xs tabular-nums"
                           />
                           {paymentRows.length > 1 && (
                             <button
@@ -1032,7 +1038,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                           value={row.reference}
                           onChange={(e) => updatePaymentRow(row.id, { reference: e.target.value.toUpperCase() })}
                           placeholder="Transaction reference code *"
-                          className="w-full min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-mono text-[#0A1C3F]"
+                          className="w-full min-h-[38px] px-3.5 rounded-full dp-glass-input text-xs font-mono"
                         />
                       )}
                       <div className="flex items-center justify-between text-[0.6875rem] text-slate-600">
@@ -1079,7 +1085,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
                 </div>
               )}
 
-              <p className="text-[0.6875rem] text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+              <p className="text-[0.6875rem] text-slate-600 dark:text-slate-300 dp-glass-regular rounded-xl p-2.5">
                 {canConvertDirectlyToSale
                   ? 'Saving will automatically convert the fulfilled order to a sale while keeping any M-Pesa/bank reference marked awaiting verification.'
                   : 'Payment recording and verification stay separate. Your submission goes straight to the business for verification and sale reconciliation.'}
@@ -1088,7 +1094,7 @@ export const MandatoryDeliveryExecutionModal: React.FC<MandatoryDeliveryExecutio
               <button
                 type="submit"
                 disabled={busy}
-                className="w-full min-h-[48px] rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-sm font-bold shadow-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                className="w-full min-h-[48px] rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-sm font-bold border border-white/25 shadow-[0_10px_24px_-8px_rgba(13,148,136,0.45)] inline-flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
                 {busy

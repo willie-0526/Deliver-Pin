@@ -221,7 +221,7 @@ export const DELIVERY_WORKFLOW_STAGE_LABELS: Record<DeliveryWorkflowStage, strin
   assigned: 'Assigned',
   in_transit: 'In Transit',
   arrived_confirmation_required: 'Confirm Arrival',
-  handover_confirmation_required: 'Confirm Handover',
+  handover_confirmation_required: 'Confirm Delivery',
   payment_recording_pending: 'Record Payment',
   reconciliation_pending: 'Awaiting Reconciliation',
   completed: 'Completed',
@@ -316,6 +316,75 @@ export function findMandatoryActiveDeliveryForUser(
   if (arrivalPending) return { delivery: arrivalPending, requiredStep: 'arrival' };
 
   return null;
+}
+
+/**
+ * Pure geofence & authorization guard deciding whether arrival confirmation may open.
+ * Blocks unassigned riders, completed/cancelled deliveries, missing destination pins,
+ * un-arrived deliveries, weak GPS accuracy, and out-of-radius arrival records.
+ */
+export function canOpenArrivalConfirmation(
+  delivery: Pick<
+    Delivery,
+    | 'status'
+    | 'assignedToUid'
+    | 'externalRiderUid'
+    | 'destinationSnapshot'
+    | 'gpsArrivalAt'
+    | 'gpsArrivalDistanceMeters'
+    | 'gpsArrivalAccuracyMeters'
+    | 'arrivalRadiusMeters'
+    | 'deletedAt'
+  >,
+  userUid: string | null | undefined
+): { allowed: boolean; reason?: string } {
+  if (!userUid) return { allowed: false, reason: 'Sign in required.' };
+  if (delivery.deletedAt) return { allowed: false, reason: 'Delivery is no longer active.' };
+  if (delivery.assignedToUid !== userUid && delivery.externalRiderUid !== userUid) {
+    return { allowed: false, reason: 'Only the assigned rider can confirm arrival.' };
+  }
+  if (delivery.status === 'completed' || delivery.status === 'cancelled' || delivery.status === 'failed') {
+    return { allowed: false, reason: 'This delivery is already closed.' };
+  }
+  if (delivery.status === 'arrived' || delivery.status === 'handover_confirmed') {
+    return { allowed: true };
+  }
+  if (delivery.status !== 'in_progress') {
+    return { allowed: false, reason: 'Start the delivery before confirming arrival.' };
+  }
+  const dest = delivery.destinationSnapshot;
+  const hasValidDest =
+    dest !== null &&
+    typeof dest.latitude === 'number' &&
+    typeof dest.longitude === 'number' &&
+    Number.isFinite(dest.latitude) &&
+    Number.isFinite(dest.longitude) &&
+    dest.latitude >= -90 &&
+    dest.latitude <= 90 &&
+    dest.longitude >= -180 &&
+    dest.longitude <= 180;
+  if (!hasValidDest) {
+    return { allowed: false, reason: 'A pinned destination is required for arrival detection.' };
+  }
+  if (!delivery.gpsArrivalAt) {
+    return { allowed: false, reason: 'Waiting for arrival at the delivery destination.' };
+  }
+  const radius = delivery.arrivalRadiusMeters && delivery.arrivalRadiusMeters > 0 ? delivery.arrivalRadiusMeters : 75;
+  if (
+    typeof delivery.gpsArrivalDistanceMeters === 'number' &&
+    (!Number.isFinite(delivery.gpsArrivalDistanceMeters) || delivery.gpsArrivalDistanceMeters > radius)
+  ) {
+    return { allowed: false, reason: 'Outside the delivery arrival area.' };
+  }
+  if (
+    typeof delivery.gpsArrivalAccuracyMeters === 'number' &&
+    (!Number.isFinite(delivery.gpsArrivalAccuracyMeters) ||
+      delivery.gpsArrivalAccuracyMeters <= 0 ||
+      delivery.gpsArrivalAccuracyMeters > 100)
+  ) {
+    return { allowed: false, reason: 'Location accuracy is not strong enough yet.' };
+  }
+  return { allowed: true };
 }
 
 /**

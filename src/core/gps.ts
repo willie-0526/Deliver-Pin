@@ -478,13 +478,13 @@ export function watchRiderPosition(callbacks: {
       let message = 'Unable to track live GPS position.';
       if (err.code === err.PERMISSION_DENIED) {
         kind = 'permission_denied';
-        message = 'Location permission denied. Enable foreground location access to detect arrival automatically, or confirm arrival manually.';
+        message = 'Location permission is needed to detect arrival at the delivery destination.';
       } else if (err.code === err.POSITION_UNAVAILABLE) {
         kind = 'position_unavailable';
-        message = 'GPS signal unavailable. Move to an open area or confirm arrival manually.';
+        message = 'Location is currently unavailable. Check device location services and move to an open area.';
       } else if (err.code === err.TIMEOUT) {
         kind = 'timeout';
-        message = 'Waiting for a fresh GPS fix...';
+        message = 'Waiting for location signal...';
       }
       callbacks.onError({ kind, message });
     },

@@ -20,6 +20,7 @@ import {
   updateRiderDeliveryProgress,
 } from '../../core/cloudService';
 import {
+  canOpenArrivalConfirmation,
   canUserStartDelivery,
   DELIVERY_WORKFLOW_STAGE_LABELS,
   resolveDeliveryWorkflowStage,
@@ -46,45 +47,44 @@ import type {
   DeliveryDispatch,
   RiderAvailabilityState,
 } from '../../core/types';
-import { MandatoryDeliveryExecutionModal } from '../deliveries/MandatoryDeliveryExecutionModal';
 
 const ARRIVAL_BADGE_META: Record<GpsArrivalState, { label: string; className: string }> = {
   en_route: {
-    label: 'En Route',
-    className: 'bg-slate-100 text-[#0A1C3F] border-slate-200',
+    label: 'On the way',
+    className: 'dp-badge-neutral',
   },
   approaching: {
     label: 'Approaching',
-    className: 'bg-orange-50 text-[#C2410C] border-orange-200',
+    className: 'dp-badge-warning',
   },
   near_destination: {
-    label: 'Near Destination',
-    className: 'bg-amber-50 text-amber-800 border-amber-300',
+    label: 'Near destination',
+    className: 'dp-badge-warning',
   },
   gps_weak: {
-    label: 'GPS Weak',
-    className: 'bg-amber-50 text-amber-900 border-amber-300',
+    label: 'Weak location signal',
+    className: 'dp-badge-warning',
   },
   permission_denied: {
-    label: 'Location Permission Denied',
-    className: 'bg-red-50 text-red-700 border-red-200',
+    label: 'Location needed',
+    className: 'dp-badge-error',
   },
   gps_unavailable: {
-    label: 'GPS Unavailable',
-    className: 'bg-red-50 text-red-700 border-red-200',
+    label: 'Location unavailable',
+    className: 'dp-badge-error',
   },
   arrival_detected: {
-    label: 'Arrival Detected',
-    className: 'bg-teal-50 text-[#0F766E] border-teal-300',
+    label: 'Arrival detected',
+    className: 'dp-badge-success',
   },
   completed: {
     label: 'Completed',
-    className: 'bg-teal-50 text-[#0F766E] border-teal-200',
+    className: 'dp-badge-success',
   },
 };
 
 function formatDistanceLabel(meters: number | null): string {
-  if (meters === null || !Number.isFinite(meters)) return 'Waiting for GPS...';
+  if (meters === null || !Number.isFinite(meters)) return 'Checking location...';
   if (meters < 1000) return `${Math.round(meters)} m away`;
   return `${(meters / 1000).toFixed(2)} km away`;
 }
@@ -124,7 +124,6 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
   const [actingId, setActingId] = useState<string | null>(null);
   const [startingDeliveryId, setStartingDeliveryId] = useState<string | null>(null);
   const [focusedDeliveryId, setFocusedDeliveryId] = useState<string | null>(initialDeliveryId || null);
-  const [manualArrivalDelivery, setManualArrivalDelivery] = useState<Delivery | null>(null);
 
   useEffect(() => {
     const targetId = openArrivalForDeliveryId || initialDeliveryId;
@@ -132,8 +131,11 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
     const match = deliveries.find((d) => d.id === targetId && d.assignedToUid === user?.uid);
     if (!match) return;
     setFocusedDeliveryId(match.id);
-    if (openArrivalForDeliveryId && match.status === 'in_progress' && !match.gpsArrivalAt) {
-      setManualArrivalDelivery(match);
+    if (openArrivalForDeliveryId) {
+      const check = canOpenArrivalConfirmation(match, user?.uid);
+      if (!check.allowed && check.reason) {
+        setFeedback({ text: check.reason, tone: 'warning' });
+      }
     }
     onClearNotificationTarget?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -249,7 +251,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
             prefs: settings?.notificationPreferences,
           });
           setFeedback({
-            text: `Arrival detected near ${trackedDelivery.customerName} (${formatDistanceLabel(result.nextState.arrivalDistanceMeters)}). Confirm arrival and handover before recording payment.`,
+            text: `Arrival detected at ${trackedDelivery.customerName}. Ready to confirm delivery.`,
             tone: 'info',
           });
         }
@@ -510,10 +512,10 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
               <div className="min-w-0">
                 <p className="text-[0.6875rem] font-bold uppercase tracking-wider text-[#FF6B00] flex items-center gap-1.5">
                   <Crosshair className="w-3.5 h-3.5" />
-                  Live Delivery Arrival Monitor
+                  Live Delivery Status
                 </p>
                 <p className="text-sm font-bold text-[#0A1C3F] mt-0.5 truncate">
-                  {trackedDelivery.customerName} · {trackedDelivery.deliveryNumber}
+                  {trackedDelivery.customerName}
                 </p>
               </div>
               {trackerState && (
@@ -554,49 +556,48 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
               heightClass="h-56"
             />
 
-            <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="rounded-2xl bg-white/75 border border-white/90 px-2 py-2">
+            <div className="grid grid-cols-2 gap-2 text-center">
+              <div className="rounded-2xl dp-metric-card px-3 py-2">
                 <p className="text-[0.625rem] font-semibold text-slate-500 uppercase">Distance</p>
                 <p className="text-xs font-bold text-[#0A1C3F] tabular-nums mt-0.5">
                   {formatDistanceLabel(liveDistance)}
                 </p>
               </div>
-              <div className="rounded-2xl bg-white/75 border border-white/90 px-2 py-2">
-                <p className="text-[0.625rem] font-semibold text-slate-500 uppercase">GPS Accuracy</p>
-                <p className="text-xs font-bold text-[#0A1C3F] tabular-nums mt-0.5">
-                  {trackerState?.lastAccuracyMeters ? `±${trackerState.lastAccuracyMeters} m` : 'Pending'}
-                </p>
-              </div>
-              <div className="rounded-2xl bg-white/75 border border-white/90 px-2 py-2">
-                <p className="text-[0.625rem] font-semibold text-slate-500 uppercase">Arrival Zone</p>
-                <p className="text-xs font-bold text-[#0A1C3F] tabular-nums mt-0.5">
-                  {activeRadius} m radius
+              <div className="rounded-2xl dp-metric-card px-3 py-2">
+                <p className="text-[0.625rem] font-semibold text-slate-500 uppercase">Status</p>
+                <p className="text-xs font-bold text-[#0A1C3F] mt-0.5">
+                  {trackerState ? ARRIVAL_BADGE_META[trackerState.status].label : 'Waiting for arrival'}
                 </p>
               </div>
             </div>
 
             {gpsErrorMessage && (
-              <div className="flex items-start gap-2 rounded-2xl bg-amber-50 border border-amber-200 px-3 py-2 text-[0.6875rem] text-amber-900">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+              <div className="flex items-start gap-2 rounded-2xl dp-badge-warning px-3 py-2 text-[0.6875rem]">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{gpsErrorMessage}</span>
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setManualArrivalDelivery(trackedDelivery)}
-                className="flex-1 min-w-[180px] min-h-[42px] rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm"
+            <div className="pt-1">
+              <div
+                className={`w-full min-h-[42px] px-4 rounded-full text-xs font-bold inline-flex items-center justify-center gap-1.5 border ${
+                  trackerState?.status === 'arrival_detected'
+                    ? 'dp-badge-success'
+                    : trackerState?.status === 'permission_denied' || trackerState?.status === 'gps_unavailable'
+                      ? 'dp-badge-error'
+                      : 'dp-badge-neutral'
+                }`}
               >
                 <CheckCircle2 className="w-4 h-4" />
                 {trackerState?.status === 'arrival_detected'
-                  ? 'Confirm Arrival & Handover'
-                  : 'Confirm Arrival / Handover'}
-              </button>
+                  ? 'Arrival detected · Ready to confirm delivery'
+                  : trackerState?.status === 'permission_denied'
+                    ? 'Location needed'
+                    : trackerState?.status === 'gps_unavailable'
+                      ? 'Location unavailable'
+                      : 'Waiting for arrival'}
+              </div>
             </div>
-            <p className="text-[0.625rem] text-slate-500">
-              GPS arrival detection runs only while DeliverPin is open in the foreground and never completes a delivery automatically.
-            </p>
           </section>
         )}
 
@@ -618,7 +619,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                     <div>
                       <p className="text-sm font-bold text-[#0A1C3F]">{dsp.customerName}</p>
                       <p className="text-xs text-slate-600 mt-0.5">
-                        {dsp.deliveryNumber} · {dsp.destinationLabel}
+                        {dsp.destinationLabel}
                       </p>
                       {dsp.instructions && (
                         <p className="text-xs text-slate-700 mt-1">{dsp.instructions}</p>
@@ -688,8 +689,6 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-[#0A1C3F]">{d.customerName}</p>
                         <p className="text-xs text-slate-600 mt-0.5">
-                          {d.deliveryNumber}
-                          {d.orderNumber ? ` · ${d.orderNumber}` : ''} ·{' '}
                           <span className="font-semibold text-[#0A1C3F]">
                             {DELIVERY_WORKFLOW_STAGE_LABELS[resolveDeliveryWorkflowStage(d)]}
                           </span>
@@ -786,7 +785,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                                 );
                                 await persistDeliveryLocally(updated);
                                 setFeedback({
-                                  text: `Accepted ${d.deliveryNumber}. Tap Start Delivery when ready.`,
+                                  text: `Accepted delivery for ${d.customerName}. Tap Start Delivery when ready.`,
                                   tone: 'info',
                                 });
                               } catch (err) {
@@ -815,7 +814,7 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                                 );
                                 await persistDeliveryLocally(updated);
                                 setFeedback({
-                                  text: `Declined ${d.deliveryNumber}. Returned to the business for reassignment.`,
+                                  text: `Declined delivery for ${d.customerName}. Returned to the business for reassignment.`,
                                   tone: 'info',
                                 });
                               } catch (err) {
@@ -846,25 +845,32 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
                       )}
                       {(d.status === 'in_progress' || d.status === 'arrived' || d.status === 'handover_confirmed') && (
                         <>
-                          {!isTracked && (
+                          {!isTracked && d.status === 'in_progress' && (
                             <button
                               type="button"
                               onClick={() => setFocusedDeliveryId(d.id)}
                               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F]"
                             >
                               <Crosshair className="w-3.5 h-3.5" />
-                              Track GPS
+                              Track Progress
                             </button>
                           )}
-                          <button
-                            type="button"
-                            disabled={actingId === d.id}
-                            onClick={() => setManualArrivalDelivery(d)}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-[0_6px_16px_rgba(13,148,136,0.28)] border border-white/25 disabled:opacity-50"
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border whitespace-nowrap ${
+                              d.gpsArrivalAt || d.status === 'arrived' || d.status === 'handover_confirmed'
+                                ? 'dp-badge-success'
+                                : 'dp-badge-neutral'
+                            }`}
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            Confirm Arrival
-                          </button>
+                            {d.status === 'handover_confirmed'
+                              ? 'Ready for payment'
+                              : d.status === 'arrived'
+                                ? 'Ready to confirm delivery'
+                                : d.gpsArrivalAt
+                                  ? 'Arrival detected'
+                                  : 'Waiting for arrival'}
+                          </span>
                         </>
                       )}
                     </div>
@@ -875,21 +881,6 @@ export const RiderDeliveriesView: React.FC<RiderDeliveriesViewProps> = ({
           )}
         </section>
       </div>
-
-      {/* Optional pre-arrival prompt when rider manually taps Confirm Arrival before GPS triggers.
-          Once GPS arrival, arrived, or handover_confirmed is persisted, App.tsx renders the locked modal globally. */}
-      {manualArrivalDelivery && manualArrivalDelivery.status === 'in_progress' && !manualArrivalDelivery.gpsArrivalAt && (
-        <MandatoryDeliveryExecutionModal
-          delivery={manualArrivalDelivery}
-          step="arrival"
-          locked={false}
-          onDismissOptional={() => setManualArrivalDelivery(null)}
-          onFinished={(text, tone) => {
-            setManualArrivalDelivery(null);
-            setFeedback({ text, tone });
-          }}
-        />
-      )}
     </div>
   );
 };

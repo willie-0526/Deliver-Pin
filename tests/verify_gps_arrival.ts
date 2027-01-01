@@ -31,6 +31,7 @@ import {
   isValidCoordinatePair,
   watchRiderPosition,
 } from '../src/core/gps';
+import { canOpenArrivalConfirmation } from '../src/core/deliveryWorkflow';
 
 let passed = 0;
 function test(name: string, fn: () => void) {
@@ -318,6 +319,50 @@ test('16. watchRiderPosition cleanup calls clearWatch + AndroidManifest forbids 
   assert.ok(!manifest.includes('ACCESS_BACKGROUND_LOCATION'), 'Must NOT request ACCESS_BACKGROUND_LOCATION');
   assert.ok(manifest.includes('com.google.android.apps.maps'), 'Should declare Google Maps package query');
   assert.ok(manifest.includes('android:scheme="geo"'), 'Should declare geo intent query');
+});
+
+test('17. canOpenArrivalConfirmation enforces geofence, accuracy, destination, and assignee', () => {
+  const baseDelivery = {
+    status: 'in_progress' as const,
+    assignedToUid: 'rider_1',
+    externalRiderUid: null,
+    destinationSnapshot: {
+      latitude: DEST.latitude,
+      longitude: DEST.longitude,
+      accuracyMeters: 10,
+      address: 'Test Rd',
+      neighbourhood: 'Test',
+      landmark: '',
+      locationDescription: '',
+      pinLabel: 'Shop' as const,
+      source: 'gps' as const,
+      capturedAt: BASE_TS,
+    },
+    gpsArrivalAt: BASE_TS,
+    gpsArrivalDistanceMeters: 30,
+    gpsArrivalAccuracyMeters: 15,
+    arrivalRadiusMeters: 75,
+    deletedAt: null,
+  };
+
+  assert.equal(canOpenArrivalConfirmation(baseDelivery, 'rider_1').allowed, true);
+  assert.equal(canOpenArrivalConfirmation(baseDelivery, 'rider_2').allowed, false);
+  assert.equal(canOpenArrivalConfirmation({ ...baseDelivery, gpsArrivalAt: null }, 'rider_1').allowed, false);
+  assert.equal(canOpenArrivalConfirmation({ ...baseDelivery, destinationSnapshot: null }, 'rider_1').allowed, false);
+  assert.equal(canOpenArrivalConfirmation({ ...baseDelivery, gpsArrivalDistanceMeters: 150 }, 'rider_1').allowed, false);
+  assert.equal(canOpenArrivalConfirmation({ ...baseDelivery, gpsArrivalAccuracyMeters: 200 }, 'rider_1').allowed, false);
+  assert.equal(canOpenArrivalConfirmation({ ...baseDelivery, status: 'completed' }, 'rider_1').allowed, false);
+  assert.equal(canOpenArrivalConfirmation({ ...baseDelivery, status: 'cancelled' }, 'rider_1').allowed, false);
+  assert.equal(canOpenArrivalConfirmation({ ...baseDelivery, status: 'assigned' }, 'rider_1').allowed, false);
+  assert.equal(canOpenArrivalConfirmation({ ...baseDelivery, status: 'arrived' }, 'rider_1').allowed, true);
+
+  // Confirm no manual arrival bypass hint remains in GPS error messages or views
+  const gpsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/core/gps.ts'), 'utf8');
+  assert.ok(!gpsSrc.includes('confirm arrival manually'));
+  const deliveriesSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/modules/business/DeliveriesAndRouteView.tsx'), 'utf8');
+  assert.ok(!deliveriesSrc.includes('manualArrivalDelivery'));
+  const riderSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/modules/rider/RiderDeliveriesView.tsx'), 'utf8');
+  assert.ok(!riderSrc.includes('manualArrivalDelivery'));
 });
 
 console.log(`\nALL ${passed}/${passed} GPS ARRIVAL TESTS PASSED.`);

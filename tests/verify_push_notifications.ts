@@ -693,6 +693,12 @@ check('CloudService, Functions, App, DeliveriesAndRouteView, and SettingsView sa
   assert.match(settings, /requestServerTestPushNotification/);
   assert.match(settings, /foreground/);
   assert.match(settings, /Device tokens are never shown/);
+
+  // App.tsx one-time non-intrusive notification permission prompt
+  assert.match(appTsx, /getNotificationPermissionState\(\)\s*===\s*'prompt'/);
+  assert.match(appTsx, /requestNotificationPermission\(\)/);
+  assert.match(appTsx, /deliverpin_notif_prompt_dismissed_v1/);
+  assert.match(appTsx, /Enable Notifications/);
 });
 
 console.log(`\nPush Notification Suite: ${passed} passed, ${failed} failed.`);

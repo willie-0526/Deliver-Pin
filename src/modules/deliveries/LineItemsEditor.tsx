@@ -7,23 +7,27 @@ import { clampString, generateId, LIMITS } from '../../core/validation';
 
 const PRODUCT_UNITS = ['Piece', 'Kilogram', 'Litre', 'Box', 'Carton', 'Bottle'] as const;
 
-// --- Shared Line Item Builder supporting existing products (editable price) + custom items ---
+// --- Shared Line Item Builder supporting existing products (editable price) + custom items saved to catalog ---
 export const LineItemsEditor: React.FC<{
   products: Product[];
   items: SaleLineItem[];
   onChange: (items: SaleLineItem[]) => void;
   heading?: string;
-}> = ({ products, items, onChange, heading = 'Delivery Items' }) => {
+  onCreateCatalogProduct?: (product: Product) => Promise<Product | void>;
+}> = ({ products, items, onChange, heading = 'Delivery Items', onCreateCatalogProduct }) => {
   const [selectedProdId, setSelectedProdId] = useState('');
   const [customName, setCustomName] = useState('');
   const [unitPriceInput, setUnitPriceInput] = useState('');
   const [customUnit, setCustomUnit] = useState('Piece');
   const [qty, setQty] = useState('1');
+  const [adding, setAdding] = useState(false);
   const [lineError, setLineError] = useState<string | null>(null);
+  const [catalogNotice, setCatalogNotice] = useState<string | null>(null);
 
   const handleSelectProduct = (prodId: string) => {
     setSelectedProdId(prodId);
     setLineError(null);
+    setCatalogNotice(null);
     const prod = products.find((p) => p.id === prodId);
     if (prod) {
       setUnitPriceInput(String(prod.sellingPriceMinor / 100));
@@ -32,8 +36,10 @@ export const LineItemsEditor: React.FC<{
     }
   };
 
-  const addItem = () => {
+  const addItem = async () => {
+    if (adding) return;
     setLineError(null);
+    setCatalogNotice(null);
     const q = Number(qty);
     if (!qty.trim() || !Number.isFinite(q) || q <= 0) {
       setLineError('Quantity must be greater than 0.');
@@ -41,7 +47,7 @@ export const LineItemsEditor: React.FC<{
     }
     const rawPrice = Number(unitPriceInput);
     if (!unitPriceInput.trim() || !Number.isFinite(rawPrice) || rawPrice < 0) {
-      setLineError('Enter a valid non-negative unit price.');
+      setLineError('Enter a valid non-negative price per item.');
       return;
     }
     const unitMinor = toMinorUnits(unitPriceInput);
@@ -68,13 +74,69 @@ export const LineItemsEditor: React.FC<{
       setUnitPriceInput('');
       setQty('1');
     } else if (customName.trim()) {
+      const cleanName = clampString(customName, LIMITS.NAME_MAX);
+      const cleanUnit = clampString(customUnit, LIMITS.UNIT_MAX) || 'Piece';
+      const normalizedKey = cleanName.trim().toLowerCase();
+      const normalizedUnit = cleanUnit.trim().toLowerCase();
+
+      // Prevent duplicate products by checking existing catalog (case-insensitive trimmed name + unit)
+      const existingMatch = products.find(
+        (p) =>
+          p.name.trim().toLowerCase() === normalizedKey &&
+          p.unit.trim().toLowerCase() === normalizedUnit &&
+          !p.deletedAt
+      );
+
+      let linkedProductId: string | null = existingMatch?.id ?? null;
+      let linkedSku: string | undefined = existingMatch?.sku || undefined;
+      let linkedCostSnapshot: number | null =
+        existingMatch && typeof existingMatch.costPriceMinor === 'number' && Number.isFinite(existingMatch.costPriceMinor)
+          ? existingMatch.costPriceMinor
+          : null;
+
+      if (existingMatch) {
+        setCatalogNotice(`Matched existing product: ${existingMatch.name}`);
+      } else if (onCreateCatalogProduct) {
+        const now = Date.now();
+        const newProduct: Product = {
+          id: generateId('prod'),
+          businessId: 'local',
+          name: cleanName,
+          description: '',
+          sku: '',
+          category: 'General',
+          sellingPriceMinor: unitMinor,
+          costPriceMinor: null,
+          trackInventory: false,
+          stockQuantity: null,
+          unit: cleanUnit,
+          active: true,
+          createdAt: now,
+          updatedAt: now,
+          version: 0,
+        };
+        setAdding(true);
+        try {
+          const saved = (await onCreateCatalogProduct(newProduct)) || newProduct;
+          linkedProductId = saved.id;
+          linkedSku = saved.sku || undefined;
+          setCatalogNotice(`Saved "${saved.name}" to product list`);
+        } catch {
+          setLineError('Unable to save item to the product list. Added to this delivery only.');
+        } finally {
+          setAdding(false);
+        }
+      }
+
       const line: SaleLineItem = {
         id: generateId('li'),
-        productId: null,
-        name: clampString(customName, LIMITS.NAME_MAX),
-        unit: clampString(customUnit, LIMITS.UNIT_MAX) || 'Piece',
+        productId: linkedProductId,
+        sku: linkedSku,
+        name: cleanName,
+        unit: cleanUnit,
         quantity: q,
         unitPriceMinor: unitMinor,
+        unitCostMinorSnapshot: linkedCostSnapshot,
         lineTotalMinor: multiplyMinor(unitMinor, q),
       };
       onChange([...items, line]);
@@ -83,7 +145,7 @@ export const LineItemsEditor: React.FC<{
       setCustomUnit('Piece');
       setQty('1');
     } else {
-      setLineError('Select a product or enter a custom item name.');
+      setLineError('Select an item or enter a new item name.');
     }
   };
 
@@ -102,10 +164,10 @@ export const LineItemsEditor: React.FC<{
 
   return (
     <div className="space-y-3 border border-slate-200 rounded-2xl p-3.5 dp-glass-regular">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-bold text-[#0A1C3F]">{heading}</span>
         {items.length > 0 && (
-          <span className="text-[0.6875rem] font-semibold text-slate-600 tabular-nums">
+          <span className="text-[0.6875rem] font-semibold text-[#0F766E] dark:text-teal-300 bg-teal-50/85 dark:bg-teal-950/35 border border-teal-200/80 dark:border-teal-700/50 rounded-full px-2.5 py-0.5 tabular-nums">
             {totalQty} total qty · {formatMoney(subtotalMinor)}
           </span>
         )}
@@ -117,15 +179,21 @@ export const LineItemsEditor: React.FC<{
         </div>
       )}
 
+      {catalogNotice && !lineError && (
+        <div className="px-2.5 py-1.5 rounded-lg bg-teal-50/80 dark:bg-teal-950/30 border border-teal-200/80 dark:border-teal-700/50 text-[0.6875rem] text-[#0F766E] dark:text-teal-300 font-medium">
+          {catalogNotice}
+        </div>
+      )}
+
       {products.filter((p) => p.active).length > 0 && (
         <GlassSelect
           size="sm"
           value={selectedProdId}
           onChange={handleSelectProduct}
-          placeholder="Select catalog product (or add custom item below)"
-          ariaLabel="Catalog product"
+          placeholder="Select Item"
+          ariaLabel="Select Item"
           options={[
-            { value: '', label: 'Select catalog product (or add custom item below)' },
+            { value: '', label: 'Select Item' },
             ...products
               .filter((p) => p.active)
               .map((p) => ({
@@ -143,8 +211,9 @@ export const LineItemsEditor: React.FC<{
             type="text"
             value={customName}
             onChange={(e) => setCustomName(e.target.value)}
-            placeholder="Custom item name"
-            className="col-span-2 h-10 px-4 rounded-full dp-glass-input text-xs"
+            placeholder="Not on the list? Add Item"
+            aria-label="Not on the list? Add Item"
+            className="col-span-2 h-10 px-3.5 rounded-full dp-glass-input text-xs"
           />
           <GlassSelect
             size="sm"
@@ -156,16 +225,16 @@ export const LineItemsEditor: React.FC<{
         </div>
       )}
 
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-[1.25fr_0.7fr_auto] gap-2">
         <input
           type="number"
           min="0"
           step="0.01"
           value={unitPriceInput}
           onChange={(e) => setUnitPriceInput(e.target.value)}
-          placeholder="Unit price (KES)"
-          aria-label="Unit price (KES)"
-          className="h-10 px-4 rounded-full dp-glass-input text-xs font-mono tabular-nums"
+          placeholder="Price per Item"
+          aria-label="Price per Item"
+          className="h-10 px-3 rounded-full dp-glass-input text-xs font-mono tabular-nums min-w-0"
         />
         <input
           type="number"
@@ -175,19 +244,20 @@ export const LineItemsEditor: React.FC<{
           onChange={(e) => setQty(e.target.value)}
           placeholder="Qty"
           aria-label="Quantity"
-          className="h-10 px-4 rounded-full dp-glass-input text-xs font-mono tabular-nums"
+          className="h-10 px-3 rounded-full dp-glass-input text-xs font-mono tabular-nums min-w-0"
         />
         <button
           type="button"
-          onClick={addItem}
-          className="h-10 rounded-full dp-glass-navy-cta text-xs font-semibold"
+          onClick={() => void addItem()}
+          disabled={adding}
+          className="h-10 px-4 rounded-full dp-glass-navy-cta text-xs font-semibold whitespace-nowrap disabled:opacity-60"
         >
-          Add Item
+          {adding ? 'Saving...' : 'Add Item'}
         </button>
       </div>
 
       {items.length > 0 && (
-        <div className="divide-y divide-slate-200 bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="divide-y divide-slate-200 bg-white rounded-xl overflow-hidden dp-delivery-items-glow">
           {items.map((item) => (
             <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
               <div className="min-w-0 flex-1">

@@ -579,9 +579,9 @@ html[data-text-size="xlarge"] select {
 
 /* Glass Control / Icon Circle / Neutral Pill */
 .dp-glass-control {
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.78);
   color: #0A1C3F;
-  border: 1px solid rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(16, 40, 82, 0.18);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.95),
     0 6px 16px -6px rgba(10, 28, 63, 0.16),
@@ -729,6 +729,23 @@ html[data-text-size="xlarge"] select {
 }
 .dp-surface-row:hover {
   background: var(--dp-surface-elevated);
+}
+
+/* Delivery Items selected-products container: subtle brand-orange outer glow (not per item) */
+.dp-delivery-items-glow {
+  border: 1px solid rgba(255, 107, 0, 0.42);
+  box-shadow:
+    0 0 0 1px rgba(255, 107, 0, 0.12),
+    0 0 14px -2px rgba(255, 107, 0, 0.22),
+    0 6px 18px -10px rgba(10, 28, 63, 0.12);
+}
+
+.dark .dp-delivery-items-glow {
+  border-color: rgba(255, 122, 26, 0.56);
+  box-shadow:
+    0 0 0 1px rgba(255, 122, 26, 0.18),
+    0 0 18px -2px rgba(255, 122, 26, 0.30),
+    0 8px 22px -10px rgba(0, 0, 0, 0.52);
 }
 
 /* Verified Location Frosted Mint Badge */

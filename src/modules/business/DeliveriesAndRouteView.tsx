@@ -6,7 +6,6 @@ import {
   Camera,
   CheckCircle2,
   Compass,
-  Crosshair,
   ExternalLink,
   Loader2,
   Navigation,
@@ -61,6 +60,7 @@ import type {
 } from '../../core/types';
 import { clampString, LIMITS } from '../../core/validation';
 import {
+  canOpenArrivalConfirmation,
   canUserStartDelivery,
   DELIVERY_STATUS_LABELS,
   DELIVERY_WORKFLOW_STAGE_LABELS,
@@ -68,7 +68,6 @@ import {
   resolveDeliveryWorkflowStage,
 } from '../../core/deliveryWorkflow';
 import { DeliveryDetailsModal } from '../deliveries/DeliveryDetailsModal';
-import { MandatoryDeliveryExecutionModal } from '../deliveries/MandatoryDeliveryExecutionModal';
 import { NewDeliveryModal } from '../deliveries/NewDeliveryModal';
 import { WhosDeliveringModal } from '../deliveries/WhosDeliveringModal';
 import { GuidedOrderDeliveryWizard, type WizardScreen } from './GuidedOrderDeliveryWizard';
@@ -77,6 +76,8 @@ interface DeliveriesAndRouteViewProps {
   onOpenDepotSetup: () => void;
   initialSubTab?: 'deliveries' | 'route';
   onClearInitialSubTab?: () => void;
+  initialNewDeliveryCustomer?: Customer | null;
+  onClearInitialNewDeliveryCustomer?: () => void;
   initialDeliveryId?: string | null;
   openArrivalForDeliveryId?: string | null;
   onClearNotificationTarget?: () => void;
@@ -127,6 +128,8 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   onOpenDepotSetup,
   initialSubTab,
   onClearInitialSubTab,
+  initialNewDeliveryCustomer,
+  onClearInitialNewDeliveryCustomer,
   initialDeliveryId,
   openArrivalForDeliveryId,
   onClearNotificationTarget,
@@ -158,7 +161,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   } = useApp();
   const [reconcilingId, setReconcilingId] = useState<string | null>(null);
   const [startingId, setStartingId] = useState<string | null>(null);
-  const [manualArrivalDelivery, setManualArrivalDelivery] = useState<Delivery | null>(null);
+  const [ownerLocationIssue, setOwnerLocationIssue] = useState<'permission_denied' | 'unavailable' | null>(null);
   const ownerTrackerRef = React.useRef<ArrivalTrackerState | null>(null);
   const ownerArrivalNotifiedRef = React.useRef<Set<string>>(new Set());
 
@@ -177,6 +180,14 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   const [statusTab, setStatusTab] = useState<StatusFilterTab>('pending');
   const [searchQuery, setSearchQuery] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const [createDefaultCustomer, setCreateDefaultCustomer] = useState<Customer | null>(null);
+
+  useEffect(() => {
+    if (!initialNewDeliveryCustomer) return;
+    setCreateDefaultCustomer(initialNewDeliveryCustomer);
+    setCreateOpen(true);
+    onClearInitialNewDeliveryCustomer?.();
+  }, [initialNewDeliveryCustomer, onClearInitialNewDeliveryCustomer]);
   const [wizardConfig, setWizardConfig] = useState<{
     open: boolean;
     step: WizardScreen;
@@ -210,13 +221,10 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
       else if (STATUS_BUCKETS.delivered.includes(target.status)) setStatusTab('delivered');
       else if (STATUS_BUCKETS.failed.includes(target.status)) setStatusTab('failed');
       else setStatusTab('pending');
-      setSearchQuery(target.deliveryNumber || target.customerName || '');
-      if (
-        openArrivalForDeliveryId &&
-        target.assignedToUid === user?.uid &&
-        target.status === 'in_progress'
-      ) {
-        setManualArrivalDelivery(target);
+      setSearchQuery(target.customerName || '');
+      if (openArrivalForDeliveryId && !canOpenArrivalConfirmation(target, user?.uid).allowed) {
+        const check = canOpenArrivalConfirmation(target, user?.uid);
+        if (check.reason) setStatusMessage(check.reason);
       }
     } else {
       setStatusMessage('Delivery record is no longer available.');
@@ -244,6 +252,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
   useEffect(() => {
     if (!ownerSelfTrackedDelivery || !ownerSelfTrackedDelivery.destinationSnapshot || !user) {
       ownerTrackerRef.current = null;
+      setOwnerLocationIssue(null);
       return;
     }
     const dest = ownerSelfTrackedDelivery.destinationSnapshot;
@@ -258,6 +267,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
 
     const handle = watchRiderPosition({
       onFix: (fix) => {
+        setOwnerLocationIssue(null);
         const cur = ownerTrackerRef.current;
         if (!cur || cur.deliveryId !== deliveryId) return;
         const result = evaluateArrivalFix({
@@ -293,8 +303,12 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
           });
         }
       },
-      onError: () => {
-        // Non-blocking: manual Confirm Arrival remains available on the card
+      onError: (err) => {
+        if (err.kind === 'permission_denied') {
+          setOwnerLocationIssue('permission_denied');
+        } else if (err.kind === 'position_unavailable' || err.kind === 'unsupported') {
+          setOwnerLocationIssue('unavailable');
+        }
       },
     });
     return () => handle.stop();
@@ -593,12 +607,12 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
           settings?.navigationApp || 'google_maps'
         );
         if (!navRes.launched) {
-          setStatusMessage(`${d.deliveryNumber} is now In Transit. ${navRes.error || 'Could not open maps app.'}`);
+          setStatusMessage(`Delivery to ${d.customerName} is now In Transit. ${navRes.error || 'Could not open maps app.'}`);
           return;
         }
       }
       setStatusMessage(
-        `${d.deliveryNumber} started. Confirm arrival, handover, and payment when you reach ${d.customerName}.`
+        `Delivery to ${d.customerName} started. Confirm arrival and delivery when you reach the destination.`
       );
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Unable to start delivery.');
@@ -632,7 +646,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
       }
       setSelectedStopIds((prev) => prev.filter((id) => id !== failTarget.id));
       setComputedRoute(null);
-      setStatusMessage(`${failTarget.deliveryNumber} cancelled and moved to Failed.`);
+      setStatusMessage(`Delivery to ${failTarget.customerName} cancelled and moved to Failed.`);
       setFailTarget(null);
       setFailReason('');
     } catch (err) {
@@ -664,7 +678,10 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
             {permissions.canManageDeliveries && (
               <button
                 type="button"
-                onClick={() => setCreateOpen(true)}
+                onClick={() => {
+                  setCreateDefaultCustomer(null);
+                  setCreateOpen(true);
+                }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full dp-glass-control text-[#0A1C3F] text-xs font-semibold"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -780,12 +797,6 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-[#0A1C3F]">{d.customerName}</span>
-                          <span className="text-[0.6875rem] font-mono text-slate-500">{d.deliveryNumber}</span>
-                          {d.orderNumber && (
-                            <span className="px-2 py-0.5 rounded-full text-[0.625rem] font-mono font-semibold bg-slate-100 text-slate-700 border border-slate-200">
-                              {d.orderNumber}
-                            </span>
-                          )}
                           <span
                             className={`px-2.5 py-0.5 rounded-full text-[0.625rem] font-bold uppercase tracking-wide ${
                               stage === 'completed'
@@ -825,11 +836,8 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                           {d.assignedToName ? ` · Assigned to ${d.assignedToName}` : ''}
                         </p>
                         {d.gpsArrivalAt && (
-                          <p className="text-[0.6875rem] text-[#0F766E] mt-0.5">
-                            GPS arrival logged {new Date(d.gpsArrivalAt).toLocaleTimeString()}
-                            {typeof d.gpsArrivalDistanceMeters === 'number'
-                              ? ` (${Math.round(d.gpsArrivalDistanceMeters)} m)`
-                              : ''}
+                          <p className="text-[0.6875rem] font-medium text-[#0F766E] mt-0.5">
+                            Arrival detected
                           </p>
                         )}
                         {(() => {
@@ -897,14 +905,23 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                       )}
 
                       {isAssignedToMe && d.status === 'in_progress' && (
-                        <button
-                          type="button"
-                          onClick={() => setManualArrivalDelivery(d)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-xs font-bold shadow-sm border border-white/25"
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border whitespace-nowrap ${
+                            d.gpsArrivalAt
+                              ? 'dp-badge-success'
+                              : ownerLocationIssue
+                                ? 'dp-badge-warning'
+                                : 'dp-badge-neutral'
+                          }`}
                         >
-                          <Crosshair className="w-3.5 h-3.5" />
-                          Confirm Arrival
-                        </button>
+                          {d.gpsArrivalAt
+                            ? 'Arrival detected'
+                            : ownerLocationIssue === 'permission_denied'
+                              ? 'Location needed'
+                              : ownerLocationIssue === 'unavailable'
+                                ? 'Location unavailable'
+                                : 'Waiting for arrival'}
+                        </span>
                       )}
 
                       {isOpen && (isOwner || permissions.canDispatchRiders || permissions.canManageDeliveries) && (
@@ -961,12 +978,12 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                               delivery: d,
                             })
                           }
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F]"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] whitespace-nowrap"
                         >
                           {d.paymentVerificationStatus === 'awaiting_verification' ||
                           d.status === 'payment_pending_verification'
                             ? 'Verify Payment'
-                            : 'Workflow'}
+                            : 'Progress'}
                         </button>
                       )}
 
@@ -987,9 +1004,9 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setSendDetailsTarget(d)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-control text-[#0A1C3F] text-xs font-semibold"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full dp-glass-control text-[#0A1C3F] text-xs font-semibold whitespace-nowrap shrink-0"
                         >
-                          <Send className="w-3.5 h-3.5" />
+                          <Send className="w-3.5 h-3.5 shrink-0" />
                           Send Details
                         </button>
                       )}
@@ -1254,14 +1271,23 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
                             </button>
                           )}
                           {delivery && delivery.assignedToUid === user?.uid && delivery.status === 'in_progress' && (
-                            <button
-                              type="button"
-                              onClick={() => setManualArrivalDelivery(delivery)}
-                              className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-gradient-to-b from-[#14B8A6] to-[#0D9488] text-white text-[0.6875rem] font-bold"
+                            <span
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[0.6875rem] font-semibold border whitespace-nowrap ${
+                                delivery.gpsArrivalAt
+                                  ? 'dp-badge-success'
+                                  : ownerLocationIssue
+                                    ? 'dp-badge-warning'
+                                    : 'dp-badge-neutral'
+                              }`}
                             >
-                              <Crosshair className="w-3 h-3" />
-                              Confirm Arrival
-                            </button>
+                              {delivery.gpsArrivalAt
+                                ? 'Arrival detected'
+                                : ownerLocationIssue === 'permission_denied'
+                                  ? 'Location needed'
+                                  : ownerLocationIssue === 'unavailable'
+                                    ? 'Location unavailable'
+                                    : 'Waiting for arrival'}
+                            </span>
                           )}
                           <button
                             type="button"
@@ -1415,8 +1441,11 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
         open={createOpen}
         customers={customers}
         products={products}
-        defaultCustomer={null}
-        onClose={() => setCreateOpen(false)}
+        defaultCustomer={createDefaultCustomer}
+        onClose={() => {
+          setCreateOpen(false);
+          setCreateDefaultCustomer(null);
+        }}
         onSave={async (order, balanceDeltaMinor, delivery) => {
           const orderPayload = { ...order, businessId: workspaceId, createdBy: user?.uid || 'local' };
           let persistedDelivery: Delivery | null = null;
@@ -1427,10 +1456,11 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
             await saveOrder(orderPayload, balanceDeltaMinor);
           }
           setCreateOpen(false);
+          setCreateDefaultCustomer(null);
           if (persistedDelivery) {
             setAssignTarget(persistedDelivery);
           } else {
-            setStatusMessage(`Delivery ${orderPayload.orderNumber} saved.`);
+            setStatusMessage(`Delivery saved for ${orderPayload.customerName}.`);
           }
         }}
       />
@@ -1454,7 +1484,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
             : null
         }
         onCompleted={(d) => {
-          setStatusMessage(`${d.deliveryNumber}: ${DELIVERY_STATUS_LABELS[d.status]}`);
+          setStatusMessage(`${d.customerName}: ${DELIVERY_STATUS_LABELS[d.status]}`);
         }}
       />
 
@@ -1547,7 +1577,7 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
       <ModalSheet
         open={Boolean(failTarget)}
         onClose={() => setFailTarget(null)}
-        title={`Mark ${failTarget?.deliveryNumber || 'Delivery'} Failed`}
+        title="Mark Delivery Failed"
         subtitle={failTarget ? `Customer: ${failTarget.customerName}` : undefined}
         size="sm"
         footer={
@@ -1586,20 +1616,6 @@ export const DeliveriesAndRouteView: React.FC<DeliveriesAndRouteViewProps> = ({
           </div>
         </div>
       </ModalSheet>
-
-      {/* Optional pre-arrival prompt when assigned owner/staff taps Confirm Arrival manually */}
-      {manualArrivalDelivery && manualArrivalDelivery.status === 'in_progress' && !manualArrivalDelivery.gpsArrivalAt && (
-        <MandatoryDeliveryExecutionModal
-          delivery={manualArrivalDelivery}
-          step="arrival"
-          locked={false}
-          onDismissOptional={() => setManualArrivalDelivery(null)}
-          onFinished={(msg) => {
-            setManualArrivalDelivery(null);
-            setStatusMessage(msg);
-          }}
-        />
-      )}
     </>
   );
 };

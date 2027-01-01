@@ -25,7 +25,7 @@ import {
   appNavigationManager,
   shouldShowBottomNav,
 } from './core/navigation/hierarchicalNavigation';
-import type { Customer, Delivery, InvitationPreview, Order } from './core/types';
+import type { Customer, InvitationPreview } from './core/types';
 import { CustomersView } from './modules/business/CustomersView';
 import { DeliveriesAndRouteView } from './modules/business/DeliveriesAndRouteView';
 import { HomePinHereView } from './modules/business/HomePinHereView';
@@ -34,15 +34,15 @@ import { SalesOrdersView } from './modules/business/SalesOrdersView';
 import { extractInviteTokenFromLocation, getPendingInviteToken, isValidInviteTokenFormat, savePendingInviteToken } from './core/invitations';
 import {
   consumePendingNotificationPayload,
+  getNotificationPermissionState,
   parseNotificationPayload,
+  requestNotificationPermission,
   resolveNotificationRoute,
   savePendingNotificationPayload,
 } from './core/notifications';
 import { findMandatoryActiveDeliveryForUser } from './core/deliveryWorkflow';
 import { markStartup } from './core/startupMetrics';
 import { MandatoryDeliveryExecutionModal } from './modules/deliveries/MandatoryDeliveryExecutionModal';
-import { NewDeliveryModal } from './modules/deliveries/NewDeliveryModal';
-import { WhosDeliveringModal } from './modules/deliveries/WhosDeliveringModal';
 import { BusinessOnboardingView } from './modules/onboarding/BusinessOnboardingView';
 import { InvitationAcceptView } from './modules/onboarding/InvitationAcceptView';
 import { RiderOnboardingView } from './modules/onboarding/RiderOnboardingView';
@@ -165,11 +165,7 @@ const AppShell: React.FC = () => {
     setActiveTab,
     navSnapshot,
     customers,
-    products,
     deliveries,
-    teamMembers,
-    riderAvailabilities,
-    workspaceId,
     activeBusiness,
     memberships,
     selectBusiness,
@@ -190,15 +186,12 @@ const AppShell: React.FC = () => {
     posRecoveryError,
     isOnline,
     completeGoogleRecovery,
-    saveOrder,
-    saveOrderWithDelivery,
-    saveDelivery,
-    persistDeliveryLocally,
   } = useApp();
 
   const [pinHereOpen, setPinHereOpen] = useState(false);
-  const [newDeliveryCustomer, setNewDeliveryCustomer] = useState<Customer | null>(null);
-  const [assignAfterNewDelivery, setAssignAfterNewDelivery] = useState<{ order: Order; delivery: Delivery } | null>(null);
+  const [initialNewDeliveryCustomer, setInitialNewDeliveryCustomer] = useState<Customer | null>(null);
+  const [notifPromptOpen, setNotifPromptOpen] = useState(false);
+  const [notifPromptBusy, setNotifPromptBusy] = useState(false);
   const [customerInitialSearch, setCustomerInitialSearch] = useState('');
   const [deliveriesInitialSubTab, setDeliveriesInitialSubTab] = useState<'deliveries' | 'route' | undefined>(undefined);
   const [depotModalOpen, setDepotModalOpen] = useState(false);
@@ -228,6 +221,26 @@ const AppShell: React.FC = () => {
   const posRecoveryActiveRef = useRef<boolean>(Boolean(posRecoveryState?.active));
   const mandatoryDeliveryActiveRef = useRef<boolean>(Boolean(mandatoryDeliveryLock));
   const posLockActiveRef = useRef<boolean>(posLockActive);
+
+  // One-time, non-intrusive notification permission prompt when authenticated and not yet decided
+  useEffect(() => {
+    if (bootState !== 'authenticated') return;
+    if (posRecoveryState?.active || mandatoryDeliveryLock) return;
+    const NOTIF_DISMISSED_KEY = 'deliverpin_notif_prompt_dismissed_v1';
+    try {
+      if (window.localStorage.getItem(NOTIF_DISMISSED_KEY) === '1') return;
+    } catch {
+      return;
+    }
+    if (getNotificationPermissionState() === 'prompt') {
+      const timer = window.setTimeout(() => {
+        if (getNotificationPermissionState() === 'prompt') {
+          setNotifPromptOpen(true);
+        }
+      }, 900);
+      return () => window.clearTimeout(timer);
+    }
+  }, [bootState, posRecoveryState?.active, mandatoryDeliveryLock]);
   const bootStateRef = useRef(bootState);
   const membershipsRef = useRef(memberships);
   const activeBusinessIdRef = useRef<string | null>(activeBusiness?.id ?? null);
@@ -645,7 +658,9 @@ const AppShell: React.FC = () => {
             initialSearch={customerInitialSearch}
             onClearInitialSearch={() => setCustomerInitialSearch('')}
             onCreateOrderForCustomer={(c) => {
-              setNewDeliveryCustomer(c);
+              setInitialNewDeliveryCustomer(c);
+              setDeliveriesInitialSubTab('deliveries');
+              setActiveTab('deliveries');
             }}
           />
         );
@@ -654,6 +669,8 @@ const AppShell: React.FC = () => {
           <DeliveriesAndRouteView
             initialSubTab={deliveriesInitialSubTab}
             onClearInitialSubTab={() => setDeliveriesInitialSubTab(undefined)}
+            initialNewDeliveryCustomer={initialNewDeliveryCustomer}
+            onClearInitialNewDeliveryCustomer={() => setInitialNewDeliveryCustomer(null)}
             initialDeliveryId={notifDeliveryTargetId}
             openArrivalForDeliveryId={notifArrivalTargetId}
             onClearNotificationTarget={() => {
@@ -1012,70 +1029,83 @@ const AppShell: React.FC = () => {
         )}
       </ModalSheet>
 
-      {/* Shared New Delivery Modal opened directly from Customer Details */}
-      <NewDeliveryModal
-        open={Boolean(newDeliveryCustomer)}
-        customers={customers}
-        products={products}
-        defaultCustomer={newDeliveryCustomer}
-        onClose={() => setNewDeliveryCustomer(null)}
-        onSave={async (order, balanceDeltaMinor, delivery) => {
-          const orderPayload = { ...order, businessId: workspaceId, createdBy: user?.uid || 'local' };
-          let persistedDelivery: Delivery | null = null;
-          if (delivery) {
-            persistedDelivery = { ...delivery, businessId: workspaceId, createdBy: user?.uid || 'local' };
-            await saveOrderWithDelivery(orderPayload, persistedDelivery, balanceDeltaMinor);
-          } else {
-            await saveOrder(orderPayload, balanceDeltaMinor);
+      {/* One-time Notification Permission Prompt (Android 13+ POST_NOTIFICATIONS & Web) */}
+      <ModalSheet
+        open={notifPromptOpen && !mandatoryDeliveryLock && !posRecoveryState?.active}
+        onClose={() => {
+          try {
+            window.localStorage.setItem('deliverpin_notif_prompt_dismissed_v1', '1');
+          } catch {
+            // ignore storage errors
           }
-          setNewDeliveryCustomer(null);
-          if (persistedDelivery) {
-            setAssignAfterNewDelivery({ order: orderPayload, delivery: persistedDelivery });
-          } else {
-            const msg = `Delivery ${orderPayload.orderNumber} saved.`;
-            setDeliveryToast({ text: msg, tone: 'info' });
-            window.setTimeout(() => {
-              setDeliveryToast((prev) => (prev?.text === msg ? null : prev));
-            }, 4500);
-          }
+          setNotifPromptOpen(false);
         }}
-      />
-
-      {/* Shared "Who's delivering?" Modal chained immediately after New Delivery from Customer Details */}
-      {assignAfterNewDelivery && user && (
-        <WhosDeliveringModal
-          open
-          delivery={assignAfterNewDelivery.delivery}
-          order={assignAfterNewDelivery.order}
-          businessExpirySeconds={activeBusiness?.dispatchExpirySeconds || 60}
-          owner={{ uid: user.uid, name: user.displayName || user.email || 'Owner' }}
-          riders={teamMembers.filter(
-            (m) =>
-              m.status === 'active' &&
-              !m.removedAt &&
-              (m.role === 'rider' || (m.role === 'staff' && Boolean(m.hasRiderAccess)))
-          )}
-          riderAvailabilities={riderAvailabilities}
-          isOnline={isOnline}
-          workspaceId={workspaceId}
-          onClose={() => setAssignAfterNewDelivery(null)}
-          onPersistOffline={async (updated) => {
-            await saveDelivery(updated);
-          }}
-          onAssigned={(msg, updatedDelivery) => {
-            if (updatedDelivery && workspaceId !== 'local' && isOnline) {
-              void persistDeliveryLocally(updatedDelivery);
-            }
-            setDeliveryToast({ text: msg, tone: 'info' });
-            window.setTimeout(() => {
-              setDeliveryToast((prev) => (prev?.text === msg ? null : prev));
-            }, 4500);
-          }}
-          onStartDelivery={() => {
-            setActiveTab('deliveries');
-          }}
-        />
-      )}
+        title="Stay Updated on Deliveries"
+        size="sm"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={notifPromptBusy}
+              onClick={() => {
+                try {
+                  window.localStorage.setItem('deliverpin_notif_prompt_dismissed_v1', '1');
+                } catch {
+                  // ignore storage errors
+                }
+                setNotifPromptOpen(false);
+              }}
+              className="min-h-[42px] px-4 rounded-full dp-glass-control text-xs font-semibold text-[#0A1C3F] disabled:opacity-50"
+            >
+              Not Now
+            </button>
+            <button
+              type="button"
+              disabled={notifPromptBusy}
+              onClick={async () => {
+                setNotifPromptBusy(true);
+                try {
+                  window.localStorage.setItem('deliverpin_notif_prompt_dismissed_v1', '1');
+                } catch {
+                  // ignore storage errors
+                }
+                try {
+                  const res = await requestNotificationPermission();
+                  if (res === 'granted') {
+                    setDeliveryToast({ text: 'Notifications enabled for delivery updates.', tone: 'info' });
+                    window.setTimeout(() => {
+                      setDeliveryToast((prev) =>
+                        prev?.text === 'Notifications enabled for delivery updates.' ? null : prev
+                      );
+                    }, 4000);
+                  }
+                } finally {
+                  setNotifPromptBusy(false);
+                  setNotifPromptOpen(false);
+                }
+              }}
+              className="min-h-[42px] px-5 rounded-full dp-glass-orange-cta text-xs font-bold disabled:opacity-50"
+            >
+              {notifPromptBusy ? 'Enabling...' : 'Enable Notifications'}
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-full dp-glass-regular flex items-center justify-center shrink-0">
+              <Bell className="w-5 h-5 text-[#FF6B00]" />
+            </div>
+            <p className="font-semibold text-[#0A1C3F] dark:text-slate-100">
+              Turn on notifications so you never miss important delivery alerts.
+            </p>
+          </div>
+          <p>
+            Receive timely updates for new delivery assignments, offers, reassignments, and arrival confirmations.
+            You can change this anytime in Account &rarr; Notifications.
+          </p>
+        </div>
+      </ModalSheet>
 
       {/* Persisted non-dismissible Delivery Completion Gate (Arrival -> Handover -> Payment) */}
       {bootState === 'authenticated' && !posRecoveryState?.active && mandatoryDeliveryLock && (

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { GlassSelect } from '../../components/GlassSelect';
 import { ModalSheet } from '../../components/ModalSheet';
+import { useApp } from '../../core/AppContext';
 import {
   classifySubmittedPayment,
   getDeterministicPaymentRecordId,
@@ -55,6 +56,7 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
   onClose,
   onSave,
 }) => {
+  const { saveProduct } = useApp();
   const [customerId, setCustomerId] = useState(defaultCustomer?.id || '');
   const [items, setItems] = useState<SaleLineItem[]>([]);
   const [discountInput, setDiscountInput] = useState('0');
@@ -310,7 +312,7 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
       subtitle={
         editingOrder
           ? 'Updates delivery totals and customer balance in place'
-          : 'Locks the delivery destination snapshot when scheduled'
+          : undefined
       }
       size="lg"
       footer={
@@ -353,7 +355,16 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
           />
         </div>
 
-        <LineItemsEditor products={products} items={items} onChange={setItems} heading="Delivery Items" />
+        <LineItemsEditor
+          products={products}
+          items={items}
+          onChange={setItems}
+          heading="Delivery Items"
+          onCreateCatalogProduct={async (product) => {
+            await saveProduct(product);
+            return product;
+          }}
+        />
 
         {/* Live Review Summary */}
         <div className="p-3.5 rounded-2xl dp-glass-regular border border-slate-200 space-y-1.5 text-xs">
